@@ -63,6 +63,12 @@ If you handle Trellix/McAfee connectivity tickets, from either side of the desk,
 - The HX messaging endpoint (`hx_agent_msg`) was found through reverse engineering of real traffic, not official docs - it may change in a future agent version. Open an issue if it stops matching.
 - Needs privileged execution (see Requirements) - a project decision, not a technical limitation.
 
+## Credits
+
+- **Claudio Silva** - project lead ([LinkedIn](https://www.linkedin.com/in/claudiosilvagd/))
+- **Chrystian Lopes** ("Crico") - Linux field testing ([LinkedIn](https://www.linkedin.com/in/chrystianlopes-ctl/))
+- **Rodrigo Leite** ("Milk") - Windows field testing ([LinkedIn](https://www.linkedin.com/in/rodrigo-leite-60b71149))
+
 ## License
 
 MIT - see [LICENSE](LICENSE).

@@ -63,6 +63,12 @@ Se você atende chamado de conectividade Trellix/McAfee, de qualquer lado da mes
 - O endpoint de mensageria HX (`hx_agent_msg`) foi achado por engenharia reversa de tráfego, não documentação oficial - pode mudar em versão futura do agente. Abre uma issue se parar de bater.
 - Precisa de execução privilegiada (ver Requisitos) - por decisão de projeto, não limitação técnica.
 
+## Créditos
+
+- **Claudio Silva** - responsável pelo projeto ([LinkedIn](https://www.linkedin.com/in/claudiosilvagd/))
+- **Chrystian Lopes** ("Crico") - testes de campo no Linux ([LinkedIn](https://www.linkedin.com/in/chrystianlopes-ctl/))
+- **Rodrigo Leite** ("Milk") - testes de campo no Windows ([LinkedIn](https://www.linkedin.com/in/rodrigo-leite-60b71149))
+
 ## Licença
 
 MIT - ver [LICENSE](LICENSE).
