@@ -347,6 +347,39 @@ foreach ($gh in $GTI_HOSTS) {
     }
 }
 
+# IPv6 "ligado mas sem rota de verdade" (comum em rede corporativa com firewall
+# derrubando pacote v6 sem responder) trava conexao por muito mais tempo que o
+# esperado antes de desistir - TcpClient.Connect(hostname, porta) nao tem fallback
+# automatico tipo Happy Eyeballs (RFC 8305). Resolvemos o IP explicitamente, preferimos
+# IPv4, e conectamos pelo IP direto (nao mais pelo hostname) - isso tira a ambiguidade
+# de qual familia o SO tentaria primeiro. Timeout explicito curto e a segunda camada de
+# protecao, pra qualquer bloqueio silencioso (blackhole) nao travar o script inteiro.
+function Get-PreferredIP {
+    param([string[]]$Ips)
+    if (-not $Ips) { return $null }
+    $v4 = $Ips | Where-Object { ([System.Net.IPAddress]::TryParse($_, [ref]$null)) -and ([System.Net.IPAddress]::Parse($_).AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) } | Select-Object -First 1
+    if ($v4) { return $v4 }
+    return $Ips | Select-Object -First 1
+}
+
+function Connect-TcpWithTimeout {
+    param([string]$IpOrHost, [int]$Port, [int]$TimeoutMs = 5000)
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect($IpOrHost, $Port, $null, $null)
+        $connected = $iar.AsyncWaitHandle.WaitOne($TimeoutMs)
+        if (-not $connected -or -not $client.Connected) {
+            $client.Close()
+            return $null, "timeout apos ${TimeoutMs}ms conectando em ${IpOrHost}:${Port}"
+        }
+        $client.EndConnect($iar)
+        return $client, $null
+    } catch {
+        $client.Close()
+        return $null, $_.Exception.Message
+    }
+}
+
 foreach ($ep in $ENDPOINTS) {
     $epResult = [ordered]@{ label = $ep.label; host = $ep.host; port = $ep.port }
 
@@ -359,9 +392,25 @@ foreach ($ep in $ENDPOINTS) {
         $epResult.dns_error = $_.Exception.Message
     }
 
-    $tcp = Test-NetConnection -ComputerName $ep.host -Port $ep.port -WarningAction SilentlyContinue
-    $epResult.tcp_connected  = $tcp.TcpTestSucceeded
-    $epResult.remote_address = "$($tcp.RemoteAddress)"
+    # conecta pelo IP preferido (IPv4 primeiro) em vez do hostname - evita o SO decidir
+    # sozinho a familia e potencialmente escolher um IPv6 sem rota de verdade
+    $preferredIp = Get-PreferredIP -Ips $epResult.dns_ips
+    $connectTarget = if ($preferredIp) { $preferredIp } else { $ep.host }
+
+    $tcpConnected = $false
+    $tcpRemote = $null
+    if ($epResult.dns_resolved) {
+        $probeClient, $probeErr = Connect-TcpWithTimeout -IpOrHost $connectTarget -Port $ep.port -TimeoutMs 5000
+        if ($probeClient) {
+            $tcpConnected = $true
+            $tcpRemote = $connectTarget
+            $probeClient.Close()
+        } elseif ($probeErr) {
+            $epResult.tcp_error = $probeErr
+        }
+    }
+    $epResult.tcp_connected  = $tcpConnected
+    $epResult.remote_address = "$tcpRemote"
 
     $tlsOk = $false
     $tlsError = $null
@@ -378,8 +427,11 @@ foreach ($ep in $ENDPOINTS) {
             return $sslPolicyErrors -eq [System.Net.Security.SslPolicyErrors]::None
         }
         try {
-            $client = New-Object System.Net.Sockets.TcpClient
-            $client.Connect($ep.host, $ep.port)
+            # mesmo IP preferido (IPv4 primeiro) + timeout explicito usado no teste TCP acima -
+            # a identidade TLS (SNI) continua sendo o hostname/sni real, so o alvo de conexao muda
+            $tlsClient, $tlsConnErr = Connect-TcpWithTimeout -IpOrHost $connectTarget -Port $ep.port -TimeoutMs 8000
+            if (-not $tlsClient) { throw $tlsConnErr }
+            $client = $tlsClient
             $sslStream = New-Object System.Net.Security.SslStream($client.GetStream(), $false, $validationCallback)
             # SNI pode divergir do host DNS real (ex: hx_agent_msg - "agentMSG." e so roteamento
             # TLS, nao existe como subdominio DNS proprio - confirmado via nslookup)
@@ -416,7 +468,7 @@ foreach ($ep in $ENDPOINTS) {
 
     # endpoint com falha -> captura de pacotes automatica (evidencia de onde trava: rede local vs Trellix)
     if (-not $epResult.status.StartsWith("OK")) {
-        $epResult.packet_capture = Invoke-FailureCapture -TargetHost $ep.host -TargetPort $ep.port -Label $ep.key -CaptureDir $OutDir
+        $epResult.packet_capture = Invoke-FailureCapture -TargetHost $connectTarget -TargetPort $ep.port -Label $ep.key -CaptureDir $OutDir
     }
 
     $result.endpoints[$ep.key] = $epResult
