@@ -215,6 +215,61 @@ timedatectl status 2>/dev/null | grep -iE 'synchronized|ntp'
 echo "[SO] erros recentes (journalctl, 48h, qualquer componente Trellix/McAfee):"
 journalctl --since "48 hours ago" 2>/dev/null | grep -iE 'xagt|fireeye|trellix|mcafee|macmnsvc|dxlclient' | grep -iE 'error|fail|denied' | tail -10
 
+# ---------- 1c. IDENTIDADE E SAUDE DO PROPRIO AGENTE (nao so rede) ----------
+# Achado real num incidente de campo (MTE, host vplzbx01): rede 100% saudavel, mas o
+# log local do agente mostrava "Agent GUID is N/A" (componente agent_info_client) -
+# agente ficava invisivel pro lado da nuvem mesmo com conectividade perfeita. So
+# testar rede nao pega esse tipo de falha.
+echo ""
+echo "-- IDENTIDADE E SAUDE DO AGENTE --"
+
+# versao instalada - primeira pergunta de qualquer time de suporte
+if command -v rpm >/dev/null 2>&1; then
+    rpm -qa 2>/dev/null | grep -iE 'mcafee|trellix|fireeye' | while read -r pkg; do echo "  pacote instalado: $pkg"; done
+elif command -v dpkg >/dev/null 2>&1; then
+    dpkg -l 2>/dev/null | grep -iE 'mcafee|trellix|fireeye' | awk '{print "  pacote instalado: "$2" "$3}'
+fi
+
+# GUID do agente - formato de erro CONFIRMADO empiricamente (incidente MTE real,
+# log syslog visto ao vivo): "ERROR agent_info_client [pid] Agent GUID is N/A"
+guid_check=$(journalctl --since "7 days ago" 2>/dev/null | grep -i "agent_info_client\|Agent GUID" | tail -5)
+if [ -n "$guid_check" ]; then
+    if echo "$guid_check" | grep -qiE "GUID is N/A|GUID.*null|GUID.*empty"; then
+        echo "  ALERTA: GUID do agente aparece como N/A/vazio no log recente - agente pode estar"
+        echo "  invisivel pro lado da nuvem mesmo com rede 100% saudavel (mesmo padrao de um"
+        echo "  incidente real ja confirmado):"
+        echo "$guid_check" | sed 's/^/    /'
+    else
+        echo "  GUID do agente: log recente menciona agent_info_client mas sem erro de GUID ausente"
+    fi
+else
+    echo "  GUID do agente: nenhuma mencao a 'agent_info_client'/'Agent GUID' no log recente (7 dias) - nao verificavel por esse metodo nesta maquina"
+fi
+
+# certificados locais do agente - informativo. Caminhos confirmados em producao via
+# log real (/opt/McAfee/agent, /var/McAfee/agent) tem prioridade; demais candidatos
+# ainda nao verificados empiricamente, mas incluidos defensivamente
+for cert_root in /opt/McAfee/agent /var/McAfee/agent /opt/Trellix/agent /etc/McAfee /etc/Trellix; do
+    [ -d "$cert_root" ] || continue
+    find "$cert_root" -maxdepth 4 \( -name "*.pem" -o -name "*.crt" -o -name "*.cer" \) 2>/dev/null | head -10 | while read -r certfile; do
+        if command -v openssl >/dev/null 2>&1; then
+            not_after=$(openssl x509 -enddate -noout -in "$certfile" 2>/dev/null | sed 's/notAfter=//')
+            [ -n "$not_after" ] && echo "  certificado local: $certfile (expira: $not_after)"
+        fi
+    done
+done
+
+# ultima atividade registrada nos proprios logs do agente - complementa a amostragem
+# ao vivo da validacao de comunicacao com o historico que o agente ja guarda sozinho
+for log_root in /var/log/mcafee /var/log/trellix /var/McAfee/agent/logs /opt/McAfee/agent/logs; do
+    [ -d "$log_root" ] || continue
+    most_recent=$(find "$log_root" -name "*.log" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+    if [ -n "$most_recent" ]; then
+        mtime=$(date -r "$most_recent" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)
+        echo "  log mais recente do agente: $most_recent (modificado: $mtime)"
+    fi
+done
+
 # ---------- 1b. CAPTURA DE PACOTES (so quando um endpoint falha - evidencia p/ Wireshark) ----------
 
 SUDO_OK="false"

@@ -267,6 +267,81 @@ $result.recent_agent_errors = @($evts | Select-Object -First 15 | ForEach-Object
     }
 })
 
+# ---------- 1c. IDENTIDADE E SAUDE DO PROPRIO AGENTE (nao so rede) ----------
+# Achado real num incidente de campo (MTE): rede 100% saudavel, mas o log local do
+# agente mostrava "Agent GUID is N/A" - agente ficava invisivel pro lado da nuvem
+# mesmo com conectividade perfeita. So testar rede nao pega esse tipo de falha.
+$result.agent_identity = [ordered]@{}
+
+# versao instalada - primeira pergunta de qualquer time de suporte
+try {
+    $installed = Get-CimInstance Win32_Product -ErrorAction Stop | Where-Object { $_.Name -match 'Trellix|McAfee|FireEye' }
+    $result.agent_identity.installed_products = @($installed | ForEach-Object { [ordered]@{ name = $_.Name; version = $_.Version; install_date = $_.InstallDate } })
+} catch {
+    $result.agent_identity.installed_products_error = $_.Exception.Message
+}
+
+# GUID do agente - caminhos de registro candidatos. AINDA NAO CONFIRMADO
+# empiricamente em campo nesta versao/instalacao especifica (diferente do restante
+# do script, que foi validado contra maquina real) - se nao achar em nenhum
+# caminho, reporta honestamente "nao verificado", NUNCA assume que e falha.
+$guidCandidates = @(
+    "HKLM:\SOFTWARE\Network Associates\ePolicy Orchestrator\Agent",
+    "HKLM:\SOFTWARE\WOW6432Node\Network Associates\ePolicy Orchestrator\Agent",
+    "HKLM:\SOFTWARE\McAfee\Agent",
+    "HKLM:\SOFTWARE\WOW6432Node\McAfee\Agent",
+    "HKLM:\SOFTWARE\Trellix\Agent",
+    "HKLM:\SOFTWARE\WOW6432Node\Trellix\Agent"
+)
+$agentGuid = $null
+$guidSource = $null
+foreach ($path in $guidCandidates) {
+    if (Test-Path $path) {
+        $props = Get-ItemProperty -Path $path -ErrorAction SilentlyContinue
+        $guidProp = $props.PSObject.Properties | Where-Object { $_.Name -match 'GUID' -and $_.Value } | Select-Object -First 1
+        if ($guidProp) {
+            $agentGuid = $guidProp.Value
+            $guidSource = "$path\$($guidProp.Name)"
+            break
+        }
+    }
+}
+if ($agentGuid) {
+    $result.agent_identity.guid        = $agentGuid
+    $result.agent_identity.guid_source = $guidSource
+    $result.agent_identity.guid_status = "OK - GUID encontrado"
+} else {
+    $result.agent_identity.guid_status = "NAO VERIFICADO - GUID nao encontrado nos caminhos de registro conhecidos (ainda nao confirmado empiricamente em campo pra esta versao/instalacao - NAO significa falha, so que nao sabemos o caminho certo nesta maquina)"
+}
+
+# certificados locais do agente - informativo. NAO confirmamos semanticamente qual
+# certificado especifico e usado pra autenticacao mutua com a nuvem, so reportamos
+# o que existe e sua validade, pra apoiar investigacao manual se precisar
+$certSearchRoots = @("C:\ProgramData\McAfee\Agent", "C:\ProgramData\Trellix\Agent", "C:\Program Files\McAfee\Agent", "C:\Program Files\Trellix\Agent") | Where-Object { Test-Path $_ }
+$foundCerts = @()
+foreach ($root in $certSearchRoots) {
+    $certFiles = Get-ChildItem -Path $root -Recurse -Include *.pem,*.crt,*.cer,*.p12,*.pfx -ErrorAction SilentlyContinue | Select-Object -First 10
+    foreach ($cf in $certFiles) {
+        try {
+            $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cf.FullName)
+            $foundCerts += [ordered]@{ path = $cf.FullName; subject = $cert.Subject; not_after = $cert.NotAfter.ToString("o"); expired = ($cert.NotAfter -lt (Get-Date)) }
+        } catch {}
+    }
+}
+if ($foundCerts) { $result.agent_identity.local_certs = $foundCerts }
+
+# ultima atividade registrada nos proprios logs do agente - complementa a amostragem
+# ao vivo de 60s (-ValidateComm) com o historico que o agente ja guarda sozinho
+$logSearchRoots = @("C:\ProgramData\McAfee\Agent\logs", "C:\ProgramData\Trellix\Agent\logs") | Where-Object { Test-Path $_ }
+$mostRecentLog = $null
+foreach ($root in $logSearchRoots) {
+    $f = Get-ChildItem -Path $root -Filter "*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($f -and (-not $mostRecentLog -or $f.LastWriteTime -gt $mostRecentLog.LastWriteTime)) { $mostRecentLog = $f }
+}
+if ($mostRecentLog) {
+    $result.agent_identity.most_recent_log = [ordered]@{ path = $mostRecentLog.FullName; last_modified = $mostRecentLog.LastWriteTime.ToString("o") }
+}
+
 # ---------- 1b. CAPTURA DE PACOTES (so quando um endpoint falha - evidencia p/ Wireshark) ----------
 # ($script:IsAdmin ja foi checado e exigido no topo do script)
 
@@ -916,6 +991,23 @@ foreach ($key in $result.components.Keys) {
     $comp = $result.components[$key]
     $v = $componentVerdicts[$key]
     Write-Host "  $($comp.label): servico=$($comp.service_found) status=$($comp.service_status) processo=$($comp.process_running)($($comp.process_name)) arquivo=$($comp.file_found)  =>  $v"
+}
+Write-Host ""
+Write-Host "-- IDENTIDADE E SAUDE DO AGENTE --"
+if ($result.agent_identity.installed_products) {
+    foreach ($p in $result.agent_identity.installed_products) {
+        Write-Host "  produto instalado: $($p.name) - versao $($p.version) (instalado em $($p.install_date))"
+    }
+}
+Write-Host "  GUID do agente: $($result.agent_identity.guid_status)"
+if ($result.agent_identity.local_certs) {
+    foreach ($c in $result.agent_identity.local_certs) {
+        $expStr = if ($c.expired) { "EXPIRADO" } else { "valido ate $($c.not_after)" }
+        Write-Host "  certificado local: $($c.path) - $expStr"
+    }
+}
+if ($result.agent_identity.most_recent_log) {
+    Write-Host "  log mais recente do agente: $($result.agent_identity.most_recent_log.path) (modificado $($result.agent_identity.most_recent_log.last_modified))"
 }
 Write-Host ""
 Write-Host "-- ENDPOINTS DE NUVEM --"
