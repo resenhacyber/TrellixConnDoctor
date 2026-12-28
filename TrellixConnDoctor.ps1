@@ -451,9 +451,19 @@ foreach ($ep in $ENDPOINTS) {
     $epResult = [ordered]@{ label = $ep.label; host = $ep.host; port = $ep.port }
 
     try {
-        $dns = Resolve-DnsName -Name $ep.host -ErrorAction Stop
+        # consulta A e AAAA separados explicitamente (nao so "Resolve-DnsName" generico)
+        # - achado em teste real no Linux que o resolvedor do SO (getent/systemd-resolved)
+        # pode suprimir silenciosamente o IPv4 quando ha IPv6 "configurado" na interface,
+        # mesmo sem rota de verdade. Mesmo sem confirmar esse bug especifico no Windows,
+        # consultar os dois tipos de propósito e defesa barata contra o mesmo tipo de risco.
+        $dnsA    = Resolve-DnsName -Name $ep.host -Type A -ErrorAction SilentlyContinue
+        $dnsAAAA = Resolve-DnsName -Name $ep.host -Type AAAA -ErrorAction SilentlyContinue
+        $dns = @($dnsA) + @($dnsAAAA)
+        if (-not $dns -or ($dns | Where-Object { $_.IPAddress }).Count -eq 0) {
+            $dns = Resolve-DnsName -Name $ep.host -ErrorAction Stop
+        }
         $epResult.dns_resolved = $true
-        $epResult.dns_ips = @($dns | Where-Object { $_.IPAddress } | Select-Object -ExpandProperty IPAddress)
+        $epResult.dns_ips = @($dns | Where-Object { $_.IPAddress } | Select-Object -ExpandProperty IPAddress | Select-Object -Unique)
     } catch {
         $epResult.dns_resolved = $false
         $epResult.dns_error = $_.Exception.Message

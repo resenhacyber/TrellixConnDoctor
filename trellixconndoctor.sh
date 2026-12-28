@@ -317,6 +317,15 @@ if [ -n "$HX_AGENT_HOST" ]; then
     EP_DEFS+=("hx_agent_msg|HX Agent Message Bus (agentMSG) - CRITICO - nao documentado oficialmente, canal real confirmado via captura de pacotes|${HX_AGENT_HOST}|443|agentMSG.${HX_AGENT_HOST}")
 fi
 
+# "getent hosts" sozinho pode SUPRIMIR IPv4 que existe de verdade - achado em teste real
+# (systemd-resolved/glibc decide por conta propria qual familia devolver quando ha IPv6
+# "configurado" na interface, mesmo sem rota de verdade pra ele). "getent ahostsv4"/
+# "ahostsv6" forcam a familia explicitamente, sem essa ambiguidade - sempre usar os dois
+# juntos em vez de confiar no "hosts" generico.
+resolve_all_ips() {
+    { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}'; getent ahostsv6 "$1" 2>/dev/null | awk '{print $1}'; } | sort -u | tr '\n' ',' | sed 's/,$//'
+}
+
 # IPv6 "ligado mas sem rota de verdade" (comum atras de firewall corporativo que derruba
 # pacote v6 sem responder) pode fazer o teste gastar todo o timeout tentando o endereco
 # errado e nunca chegar a testar o IPv4 que funcionaria - dando falso "REDE - falha" num
@@ -404,7 +413,7 @@ for def in "${EP_DEFS[@]}"; do
     # TLS, nao existe como subdominio DNS proprio - confirmado via nslookup)
     sni="${sni:-$host}"
 
-    dns_ips=$(getent hosts "$host" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ',' | sed 's/,$//')
+    dns_ips=$(resolve_all_ips "$host")
     dns_resolved="false"; [ -n "$dns_ips" ] && dns_resolved="true"
 
     # conecta pelo IP preferido (IPv4 primeiro) em vez do hostname - evita o resolver
@@ -500,7 +509,7 @@ done
 echo ""
 echo "-- GTI (resolucao DNS, sem conexao persistente) --"
 for gh in tie.gti.trellix.com tieserver.rest.gti.trellix.com; do
-    gti_ips=$(getent hosts "$gh" 2>/dev/null | awk '{print $1}' | tr '\n' ',' | sed 's/,$//')
+    gti_ips=$(resolve_all_ips "$gh")
     gti_resolved="false"; [ -n "$gti_ips" ] && gti_resolved="true"
     echo "  $gh : resolve=$gti_resolved"
 done
