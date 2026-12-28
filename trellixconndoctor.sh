@@ -335,6 +335,67 @@ get_preferred_ip() {
     echo "${_ip_list[0]:-}"
 }
 
+# classifica o tipo de falha TCP, nao so "conectou ou nao": timeout (sem resposta -
+# bloqueio silencioso/blackhole, tipico de firewall dropando pacote) e bem diferente
+# de RST (alguem respondeu ativamente recusando) e de unreachable (sem rota) - cada
+# um aponta pra uma causa raiz diferente. exit code 124 = o "timeout" matou o processo
+# (nunca completou = blackhole); outro exit code + "refused" no stderr = RST real.
+classify_tcp_connect() {
+    local host="$1" port="$2" timeout_s="${3:-5}" err_out rc
+    err_out=$(timeout "$timeout_s" bash -c "exec 3<>/dev/tcp/$host/$port" 2>&1)
+    rc=$?
+    if [ $rc -eq 0 ]; then
+        echo "ok|"
+    elif [ $rc -eq 124 ]; then
+        echo "timeout|sem resposta em ${timeout_s}s (bloqueio silencioso/blackhole, tipico de firewall dropando pacote sem avisar)"
+    elif echo "$err_out" | grep -qi "refused"; then
+        echo "rst|porta recusou conexao ativamente (RST - alguem respondeu dizendo nao, nao e silencio)"
+    elif echo "$err_out" | grep -qi "unreachable\|no route"; then
+        echo "unreachable|sem rota de rede pro destino"
+    else
+        echo "other|$err_out"
+    fi
+}
+
+# PTR reverso - a maioria dos provedores de nuvem legitimos (AWS, GCP, Azure, etc) tem
+# PTR configurado; ausencia total e sinal fraco (nao prova nada sozinho, mas soma
+# evidencia) de IP suspeito/sequestro de DNS quando combinado com outros sinais
+get_reverse_dns() {
+    getent hosts "$1" 2>/dev/null | awk '{for(i=2;i<=NF;i++) print $i}' | head -1
+}
+
+# heuristica de deteccao de MITM/SSL-inspection: o emissor (CA) de um certificado que
+# fecha cadeia valida pode nao ser quem deveria - um proxy corporativo com CA interna
+# instalada como confiavel passa na validacao de cadeia silenciosamente. Em vez de
+# fixar o emissor exato esperado por endpoint (nao validamos empiricamente pra todos),
+# sinalizamos: (a) emissor bate com produto de inspecao SSL conhecido, ou (b) emissor
+# nao bate com nenhuma CA publica grande conhecida - os dois sao motivo de olhar mais
+# de perto, nao prova definitiva.
+check_cert_issuer() {
+    # arrays de verdade, NAO string separada por espaco - "for sig in $string_sem_aspas"
+    # quebra frases de 2+ palavras ("palo alto", "web gateway") em palavras soltas, e
+    # palavras curtas genericas como "ca" batem ate em CA legitima ("AuthentiCAtion CA")
+    local issuer_line="$1" issuer_lower sig
+    issuer_lower=$(echo "$issuer_line" | tr '[:upper:]' '[:lower:]')
+    local proxy_sigs=("zscaler" "palo alto" "fortinet" "forcepoint" "blue coat" "bluecoat"
+        "netskope" "menlo security" "cisco umbrella" "websense" "sonicwall" "barracuda"
+        "sophos" "ssl inspection" "web gateway" "proxy ca")
+    local ca_sigs=("digicert" "sectigo" "globalsign" "let's encrypt" "isrg" "amazon"
+        "google trust" "microsoft" "godaddy" "entrust" "identrust" "comodo" "starfield"
+        "usertrust" "baltimore" "verisign" "thawte" "geotrust")
+    for sig in "${proxy_sigs[@]}"; do
+        case "$issuer_lower" in
+            *"$sig"*) echo "SUSPEITO - emissor do certificado bate com produto de inspecao SSL conhecido ($sig) - possivel MITM/proxy corporativo interceptando este endpoint"; return ;;
+        esac
+    done
+    for sig in "${ca_sigs[@]}"; do
+        case "$issuer_lower" in
+            *"$sig"*) return ;;
+        esac
+    done
+    [ -n "$issuer_line" ] && echo "ATENCAO - emissor do certificado nao bate com nenhuma CA publica grande conhecida ($issuer_line) - verificar manualmente se nao e inspecao SSL"
+}
+
 declare -A EP_STATUS EP_DNS EP_TCP EP_TLS EP_CAPPATH EP_IPS
 
 for def in "${EP_DEFS[@]}"; do
@@ -352,14 +413,24 @@ for def in "${EP_DEFS[@]}"; do
     [ "$dns_resolved" = "true" ] && connect_target=$(get_preferred_ip "$dns_ips")
     [ -z "$connect_target" ] && connect_target="$host"
 
-    tcp_connected="false"
-    if timeout 5 bash -c "echo > /dev/tcp/$connect_target/$port" 2>/dev/null; then
-        tcp_connected="true"
+    reverse_dns=""
+    [ "$dns_resolved" = "true" ] && reverse_dns=$(get_reverse_dns "$connect_target")
+
+    tcp_connected="false"; tcp_fail_category=""; tcp_fail_msg=""
+    if [ "$dns_resolved" = "true" ]; then
+        tcp_result=$(classify_tcp_connect "$connect_target" "$port" 5)
+        tcp_fail_category=$(echo "$tcp_result" | cut -d'|' -f1)
+        if [ "$tcp_fail_category" = "ok" ]; then
+            tcp_connected="true"
+        else
+            tcp_fail_msg=$(echo "$tcp_result" | cut -d'|' -f2-)
+        fi
     fi
 
-    tls_ok="false"; tls_err=""
+    tls_ok="false"; tls_err=""; cert_issuer=""
     if [ "$tcp_connected" = "true" ] && command -v openssl >/dev/null 2>&1; then
         tls_out=$(echo | timeout 8 openssl s_client -connect "${connect_target}:${port}" -servername "$sni" 2>&1)
+        cert_issuer=$(echo "$tls_out" | grep -o 'issuer=.*' | head -1 | sed 's/^issuer=//')
         if echo "$tls_out" | grep -q "Verify return code: 0"; then
             tls_ok="true"
         else
@@ -378,7 +449,7 @@ for def in "${EP_DEFS[@]}"; do
     if [ "$dns_resolved" = "false" ]; then
         status="REDE - DNS nao resolve"
     elif [ "$tcp_connected" = "false" ]; then
-        status="REDE - porta $port inacessivel"
+        status="REDE - $tcp_fail_msg"
     elif [ "$tls_ok" = "false" ] && [ "$is_pinned_pki" = "true" ]; then
         status="OK (TLS nao validado por CA publica - esperado para este endpoint, que usa PKI propria da Trellix/FireEye; TCP conecta normalmente)"
     elif [ "$tls_ok" = "false" ]; then
@@ -392,10 +463,28 @@ for def in "${EP_DEFS[@]}"; do
     EP_TLS[$key]="$tls_ok"
     EP_IPS[$key]="$dns_ips"
 
+    # emissor do certificado nao bate com o esperado -> possivel MITM/SSL-inspection,
+    # mesmo com a cadeia validando (CA interna corporativa instalada como confiavel)
+    mitm_warning=""
+    if [ "$tls_ok" = "true" ] && [ "$is_pinned_pki" = "false" ]; then
+        mitm_warning=$(check_cert_issuer "$cert_issuer")
+    fi
+
     echo "  $label ($host): DNS=$dns_resolved TCP=$tcp_connected TLS=$tls_ok  =>  $status"
+    [ -n "$reverse_dns" ] && echo "    PTR reverso: $reverse_dns"
+    [ -n "$mitm_warning" ] && echo "    $mitm_warning"
 
     cap_path=""
     if [[ "$status" != OK* ]]; then
+        # traceroute automatico quando falha - localiza ONDE no caminho trava (rede
+        # local, borda do provedor, ou nuvem Trellix), nao so "nao conectou"
+        if command -v traceroute >/dev/null 2>&1; then
+            tr_out=$(timeout 15 traceroute -n -w 1 -q 1 -m 15 "$connect_target" 2>/dev/null | tail -n +2 | awk '{print $2}' | grep -v '^\*$' | tr '\n' ' ')
+            [ -n "$tr_out" ] && echo "    traceroute: $tr_out"
+        elif command -v mtr >/dev/null 2>&1; then
+            tr_out=$(timeout 15 mtr -n -r -c 2 "$connect_target" 2>/dev/null | tail -n +3 | awk '{print $2}' | tr '\n' ' ')
+            [ -n "$tr_out" ] && echo "    traceroute (mtr): $tr_out"
+        fi
         cap_result=$(capture_failure "$connect_target" "$port" "$key" "$dns_ips")
         cap_status=$(echo "$cap_result" | cut -d'|' -f1)
         cap_path=$(echo "$cap_result" | cut -d'|' -f2-)
@@ -420,6 +509,16 @@ echo ""
 echo "[REDE] proxy env: http_proxy=$http_proxy https_proxy=$https_proxy"
 if [ -f /etc/environment ]; then
     grep -i proxy /etc/environment 2>/dev/null
+fi
+# GNOME pode usar PAC (autoconfig-url) em vez de proxy fixo - so informativo aqui,
+# NAO avaliamos o script PAC por dominio (precisaria de motor JS, fora de escopo do
+# bash); no Windows isso e avaliado por dominio via GetSystemWebProxy().GetProxy()
+if command -v gsettings >/dev/null 2>&1; then
+    pac_mode=$(gsettings get org.gnome.system.proxy mode 2>/dev/null)
+    if [ "$pac_mode" = "'auto'" ]; then
+        pac_url=$(gsettings get org.gnome.system.proxy autoconfig-url 2>/dev/null)
+        echo "  PAC (autoconfig) detectado: $pac_url - NAO avaliado por dominio, so informativo"
+    fi
 fi
 
 echo "[REDE] regras de firewall local relevantes:"
