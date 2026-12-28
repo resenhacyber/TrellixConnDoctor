@@ -73,16 +73,22 @@ fi
 # fica gravado em arquivo local de config/log, mesmo numa maquina de teste
 # isolada (sem dominio). Em vez de depender de uma lista fixa de clientes
 # conhecidos, procuramos o PADRAO generico de codigo de tenant Trellix SaaS:
-# "hex" seguido de 6 caracteres alfanumericos (ex: hexabc123, hexabc123...) -
+# "hex" seguido de 6 caracteres alfanumericos (ex: hexabc123) logo antes de "-hx-" -
 # esse padrao e consistente em qualquer tenant Trellix SaaS do mundo.
 
-TENANT_CODE_PATTERN='hex[a-z0-9]\{6\}'
+# inclui o "-hx-" literal no match (grep -E nao suporta lookahead) - achado em teste de
+# campo real que o padrao solto "hex"+6 chars sem esse contexto pega falso-positivo em
+# hash/GUID aleatorio que por coincidencia comeca com "hex" em log/config.
+# chaves SEM escape (grep -E/-oE e regex estendido - "\{6\}" so vale pra regex basico,
+# com -E isso nunca casava nada e a deteccao automatica no Linux nunca funcionava de verdade)
+TENANT_CODE_PATTERN='hex[a-zA-Z0-9]{6}-hx-'
 
 detect_tenant_code() {
     local root code
     for root in /opt/fireeye /opt/Trellix /opt/trellix /opt/McAfee /opt/mcafee /etc/fireeye /etc/Trellix /etc/McAfee /var/log/fireeye /var/log/xagt; do
         [ -d "$root" ] || continue
         code=$(grep -rlioE "$TENANT_CODE_PATTERN" "$root" 2>/dev/null | head -1 | xargs -r grep -oiE "$TENANT_CODE_PATTERN" 2>/dev/null | head -1)
+        code="${code%-hx-}"
         if [ -n "$code" ]; then echo "$code" | tr '[:upper:]' '[:lower:]'; return; fi
     done
 }
@@ -630,8 +636,12 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
         hits="${HIT_COUNT[$comp]:-0}"
         samples="${SAMPLE_COUNT[$comp]:-0}"
         validated="false"; [ "$hits" -gt 0 ] 2>/dev/null && validated="true"
+        # exige folga de 1.5x (nao so >=) - janela EXATAMENTE igual ao intervalo esperado
+        # pode nao estar alinhada em fase com o ciclo real de check-in e dar "zero hits"
+        # por timing, nao por falha de verdade (mesmo fix aplicado no Windows)
         window_sufficient="false"
-        [ "$CAPTURE_SECONDS" -ge "$expected" ] 2>/dev/null && window_sufficient="true"
+        expected_margin=$(( expected + expected / 2 ))
+        [ "$CAPTURE_SECONDS" -ge "$expected_margin" ] 2>/dev/null && window_sufficient="true"
         [ "$comp" = "agent_epo" ] && [ "$AGENT_FORCED" = "true" ] && window_sufficient="true"
 
         [ "$first_cv" = "false" ] && COMM_VALIDATION_JSON="${COMM_VALIDATION_JSON},"

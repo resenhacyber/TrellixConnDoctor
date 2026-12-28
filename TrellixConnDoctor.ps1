@@ -121,7 +121,10 @@ if (-not $script:IsAdmin) {
 # ambientes que a gente ja viu.
 
 $detectMethod = $null
-$TENANT_CODE_PATTERN = 'hex[a-z0-9]{6}'
+# ancorado em "-hx-" logo depois do codigo (ex: "hexkfc402-hx-webui-1") - achado em
+# teste de campo real que o padrao solto "hex"+6 chars sem esse contexto pega falso-
+# positivo em hash/GUID aleatorio que por coincidencia comeca com "hex" em log/config
+$TENANT_CODE_PATTERN = 'hex[a-z0-9]{6}(?=-hx-)'
 
 if (-not $TenantCode) {
     $agentSearchRoots = @(
@@ -633,9 +636,13 @@ if ($ValidateComm) {
         # so declara falha CONFIRMADA se a janela observada for maior que o intervalo
         # esperado de check-in desse modulo - senao, zero hits pode ser so timing (nao
         # deu tempo de pegar o proximo check-in), e o resultado e inconclusivo.
+        # Exige folga de 1.5x (nao so >=) - achado em teste de campo real que janela
+        # EXATAMENTE igual ao intervalo esperado (ex: 60s de captura vs 60s esperado do
+        # DXL) pode nao estar alinhada em fase com o ciclo real de check-in e dar "zero
+        # hits" por pura coincidencia de timing, nao por falha de verdade.
         # EXCECAO: se forcamos o check-in agora (cmdagent.exe /C), nao dependemos mais
         # do ciclo natural - a janela curta ja e suficiente pra ser conclusiva.
-        $windowSufficient = ($CaptureSeconds -ge $expectedInterval) -or ($key -eq "agent_epo" -and $agentForced)
+        $windowSufficient = ($CaptureSeconds -ge ($expectedInterval * 1.5)) -or ($key -eq "agent_epo" -and $agentForced)
         $confidence = if ($validated) { "confirmado" } elseif ($windowSufficient) { "confirmado" } else { "inconclusivo" }
 
         $entry = [ordered]@{
