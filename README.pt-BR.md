@@ -31,6 +31,15 @@ Abrimos o código porque achamos que qualquer cliente Trellix se beneficia de um
 
 Rodar sem privilégio é bloqueado de propósito. Preferimos parar com instrução clara do que devolver resultado parcial que parece completo.
 
+### Compatibilidade Linux
+
+O objetivo é rodar em qualquer lugar que o Agente Trellix/McAfee seja oficialmente suportado, seguindo a própria documentação de plataforma da Trellix - não em toda variante possível de Linux. Na prática:
+
+- **Funciona**: qualquer distro mainstream com systemd + glibc - RHEL/CentOS/Rocky/AlmaLinux, Ubuntu, Debian, SUSE, Amazon Linux, Oracle Linux. Isso cobre praticamente toda instalação real do Agente Trellix pra Linux.
+- **Precisa de**: bash 4+ (arrays associativos, `/dev/tcp`), glibc (`getent ahostsv4`/`ahostsv6`), systemd (`systemctl` pra detecção de serviço).
+- **`traceroute`/`mtr`** são opcionais - o script usa o que estiver instalado e pula essa etapa de boa se nenhum dos dois existir.
+- **Não funciona**: Alpine/musl libc, sistemas só com BusyBox, init sem systemd (OpenRC, SysV), bash mais antigo que 4. Nenhuma dessas é plataforma que o próprio Agente Trellix mira pra deploy de servidor, então não é lacuna prioritária - mas se você esbarrar nisso, abre uma issue.
+
 ## Uso
 
 ### Windows

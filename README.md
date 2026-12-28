@@ -31,6 +31,15 @@ We're open-sourcing it because we think any Trellix customer benefits from a too
 
 Running without privilege is blocked on purpose. We'd rather stop with a clear message than hand back a partial result that looks complete.
 
+### Linux compatibility
+
+The goal is to run wherever Trellix/McAfee Agent itself is officially supported, per Trellix's own platform documentation - not on every possible Linux variant. In practice that means:
+
+- **Works**: any mainstream systemd + glibc distro - RHEL/CentOS/Rocky/AlmaLinux, Ubuntu, Debian, SUSE, Amazon Linux, Oracle Linux. This covers essentially every real-world Trellix Agent for Linux deployment.
+- **Needs**: bash 4+ (associative arrays, `/dev/tcp`), glibc (`getent ahostsv4`/`ahostsv6`), systemd (`systemctl` for service detection).
+- **`traceroute`/`mtr`** are optional - the script uses whichever is installed and skips that step gracefully if neither is present.
+- **Won't work**: Alpine/musl libc, BusyBox-only systems, non-systemd init (OpenRC, SysV), bash older than 4. These aren't platforms Trellix Agent itself targets for server deployment, so this isn't a priority gap - but if you hit it, open an issue.
+
 ## Usage
 
 ### Windows
