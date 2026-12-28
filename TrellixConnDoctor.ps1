@@ -783,7 +783,13 @@ if ($ValidateComm) {
 
     if ($result.components['agent_epo'].present) {
         if ($cmdAgentPath) {
-            Write-Host "  Forcando comunicacao imediata do Agente/ePO via cmdagent.exe /C (nao precisa esperar o ciclo de ASC)..."
+            # "/c" MINUSCULO - os switches do cmdagent.exe sao case-sensitive (confirmado
+            # na doc oficial: docs.trellix.com/docs/trellix-agent-command-line-options).
+            # "/C" maiuscula nao e reconhecido e soh imprime a ajuda (sem rodar nada) -
+            # exatamente o bug que explicava "Agente/ePO: FALHA CONFIRMADA" mesmo com
+            # cmdagent "executando com exit code 0", achado por um teste de campo real
+            # onde a saida capturada mostrou texto de ajuda em vez de confirmacao de ASC.
+            Write-Host "  Forcando comunicacao imediata do Agente/ePO via cmdagent.exe /c (nao precisa esperar o ciclo de ASC)..."
             # captura a saida REAL do cmdagent.exe (stdout/stderr), nao so o exit code -
             # exit code 0 so confirma que o processo rodou e saiu limpo, nao que a
             # comunicacao de verdade aconteceu; a saida de texto pode ter essa resposta
@@ -792,7 +798,7 @@ if ($ValidateComm) {
             $stdErrFile = Join-Path $OutDir "cmdagent_stderr_$ts.txt"
             try {
                 $triggeredAt = (Get-Date).ToUniversalTime().ToString("o")
-                $proc = Start-Process -FilePath $cmdAgentPath -ArgumentList "/C" -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop `
+                $proc = Start-Process -FilePath $cmdAgentPath -ArgumentList "/c" -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop `
                     -RedirectStandardOutput $stdOutFile -RedirectStandardError $stdErrFile
                 $stdOut = if (Test-Path $stdOutFile) { (Get-Content $stdOutFile -Raw -ErrorAction SilentlyContinue) } else { $null }
                 $stdErr = if (Test-Path $stdErrFile) { (Get-Content $stdErrFile -Raw -ErrorAction SilentlyContinue) } else { $null }
@@ -804,7 +810,7 @@ if ($ValidateComm) {
                     stdout       = $stdOut
                     stderr       = $stdErr
                 }
-                Write-Host "    cmdagent.exe /C executado (exit code $($proc.ExitCode))"
+                Write-Host "    cmdagent.exe /c executado (exit code $($proc.ExitCode))"
                 if ($stdOut) { Write-Host "    saida: $($stdOut.Trim())" }
                 if ($stdErr) { Write-Host "    erro:  $($stdErr.Trim())" -ForegroundColor Yellow }
                 $agentForced = $true
@@ -868,7 +874,7 @@ if ($ValidateComm) {
         # EXATAMENTE igual ao intervalo esperado (ex: 60s de captura vs 60s esperado do
         # DXL) pode nao estar alinhada em fase com o ciclo real de check-in e dar "zero
         # hits" por pura coincidencia de timing, nao por falha de verdade.
-        # EXCECAO: se forcamos o check-in agora (cmdagent.exe /C), nao dependemos mais
+        # EXCECAO: se forcamos o check-in agora (cmdagent.exe /c), nao dependemos mais
         # do ciclo natural - a janela curta ja e suficiente pra ser conclusiva.
         $windowSufficient = ($CaptureSeconds -ge ($expectedInterval * 1.5)) -or ($key -eq "agent_epo" -and $agentForced)
         $confidence = if ($validated) { "confirmado" } elseif ($windowSufficient) { "confirmado" } else { "inconclusivo" }

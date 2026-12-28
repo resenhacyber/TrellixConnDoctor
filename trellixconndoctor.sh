@@ -700,6 +700,10 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
             if [ -x "$p" ]; then CMDAGENT_PATH="$p"; break; fi
         done
         if [ -n "$CMDAGENT_PATH" ]; then
+            # "-c" (hifen, minusculo) e a sintaxe correta no Linux/Mac, confirmado na doc
+            # oficial (docs.trellix.com/docs/trellix-agent-command-line-options) - switches
+            # sao case-sensitive; no Windows o equivalente e "/c" (barra, tambem minusculo -
+            # "/C" maiusculo nao e reconhecido e so imprime a ajuda, bug corrigido la)
             echo "  Forcando comunicacao imediata do Agente/ePO via $CMDAGENT_PATH -c (nao precisa esperar o ciclo de ASC)..."
             if sudo -n "$CMDAGENT_PATH" -c >/dev/null 2>&1 || "$CMDAGENT_PATH" -c >/dev/null 2>&1; then
                 AGENT_FORCED="true"
