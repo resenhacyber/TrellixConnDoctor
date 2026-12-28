@@ -789,11 +789,12 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
     [ "$NUM_SAMPLES" -lt 1 ] && NUM_SAMPLES=1
     echo "  Monitorando conexoes reais por ${CAPTURE_SECONDS}s (amostra a cada ${SAMPLE_INTERVAL}s, $NUM_SAMPLES amostras)..."
 
-    declare -A HIT_COUNT SAMPLE_COUNT DISTINCT_ENDPOINTS
+    declare -A HIT_COUNT SAMPLE_COUNT DISTINCT_ENDPOINTS SYNSENT_COUNT
     for comp in agent_epo edr_hx dxl; do
         HIT_COUNT[$comp]=0
         SAMPLE_COUNT[$comp]=0
         DISTINCT_ENDPOINTS[$comp]=""
+        SYNSENT_COUNT[$comp]=0
     done
 
     for (( i=0; i<NUM_SAMPLES; i++ )); do
@@ -803,10 +804,12 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
             [ -z "$pids" ] && continue
             SAMPLE_COUNT[$comp]=$(( SAMPLE_COUNT[$comp] + 1 ))
             known_ips="${COMP_KNOWN_IPS[$comp]}"
-            matched="false"
+            matched="false"; synsent_matched="false"
             for pid in $pids; do
                 while IFS= read -r line; do
                     [ -z "$line" ] && continue
+                    # estado e o 1o campo do "ss -tnp" (ex: SYN-SENT, ESTAB, CLOSE-WAIT)
+                    state=$(echo "$line" | awk '{print $1}')
                     remote=$(echo "$line" | awk '{print $5}')
                     [ -z "$remote" ] && continue
                     # so conta porta 443/8883 (trafego Trellix); compara IP por substring
@@ -820,6 +823,11 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
                         [ -z "$ip" ] && continue
                         if echo "$remote" | grep -qF "$ip"; then
                             matched="true"
+                            # SynSent preso (nao so presente por 1 instante) e prova
+                            # ESPECIFICA do processo real do agente de que o SYN saiu mas
+                            # o SYN-ACK nunca voltou - aponta pro caminho de VOLTA
+                            # especificamente (rota assimetrica), nao pro caminho de ida
+                            [ "$state" = "SYN-SENT" ] && synsent_matched="true"
                             case "${DISTINCT_ENDPOINTS[$comp]}" in
                                 *"$remote"*) : ;;
                                 *) DISTINCT_ENDPOINTS[$comp]="${DISTINCT_ENDPOINTS[$comp]}${remote}; " ;;
@@ -829,6 +837,7 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
                 done <<< "$(echo "$SS_OUT" | grep "pid=$pid,")"
             done
             [ "$matched" = "true" ] && HIT_COUNT[$comp]=$(( HIT_COUNT[$comp] + 1 ))
+            [ "$synsent_matched" = "true" ] && SYNSENT_COUNT[$comp]=$(( SYNSENT_COUNT[$comp] + 1 ))
         done
         [ $i -lt $(( NUM_SAMPLES - 1 )) ] && sleep "$SAMPLE_INTERVAL"
     done
@@ -863,6 +872,13 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
         [ "$CAPTURE_SECONDS" -ge "$expected_margin" ] 2>/dev/null && window_sufficient="true"
         [ "$comp" = "agent_epo" ] && [ "$AGENT_FORCED" = "true" ] && window_sufficient="true"
 
+        # SynSent preso em 2+ amostras (6s+) e prova direta, do processo REAL do agente,
+        # de que o SYN de ida saiu mas o SYN-ACK de volta nunca chegou - sinal especifico
+        # de bloqueio no caminho de VOLTA (rota assimetrica), mais preciso que so "0 hits"
+        synsent_count="${SYNSENT_COUNT[$comp]:-0}"
+        return_path_suspect="false"
+        [ "$synsent_count" -ge 2 ] 2>/dev/null && return_path_suspect="true"
+
         [ "$first_cv" = "false" ] && COMM_VALIDATION_JSON="${COMM_VALIDATION_JSON},"
         first_cv="false"
 
@@ -873,6 +889,10 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
             continue
         fi
         ANY_PRESENT="true"
+
+        if [ "$return_path_suspect" = "true" ]; then
+            echo "  ALERTA: $label - SYN preso em SYN-SENT por $synsent_count amostras (~$(( synsent_count * SAMPLE_INTERVAL ))s) pro destino esperado. O agente MANDOU o pedido mas o SYN-ACK de volta nunca chegou - sinal especifico de bloqueio no CAMINHO DE VOLTA (rota assimetrica), diferente de bloqueio generico de saida."
+        fi
 
         if [ "$validated" = "true" ]; then
             printf "  [%-24s] OK           - comunicando (%s/%s amostras) -> %s\n" "$label" "$hits" "$samples" "${DISTINCT_ENDPOINTS[$comp]}"
@@ -892,7 +912,7 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
         fi
 
         COMM_VALIDATION_JSON="${COMM_VALIDATION_JSON}
-    \"$comp\": {\"pids\": \"$pids\", \"hit_count\": $hits, \"sample_count\": $samples, \"expected_interval_sec\": $expected, \"window_sufficient\": $window_sufficient, \"pid_correlation_elevated\": $PID_CORRELATION_ELEVATED, \"validated\": $validated}"
+    \"$comp\": {\"pids\": \"$pids\", \"hit_count\": $hits, \"sample_count\": $samples, \"expected_interval_sec\": $expected, \"window_sufficient\": $window_sufficient, \"pid_correlation_elevated\": $PID_CORRELATION_ELEVATED, \"synsent_sample_count\": $synsent_count, \"return_path_suspect\": $return_path_suspect, \"validated\": $validated}"
     done
 
     echo ""

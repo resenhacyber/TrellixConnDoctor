@@ -904,9 +904,15 @@ if ($ValidateComm) {
             }
             $relevantConns = @($liveConns | Where-Object { $_.RemotePort -in @(443, 8883) })
             $matchedKnown = @($relevantConns | Where-Object { $_.RemoteAddress -in $compKnownIps[$key] })
+            # SynSent PRESO (nao so presente por 1 instante) no destino conhecido e prova
+            # ESPECIFICA do processo real do agente de que o SYN saiu mas o SYN-ACK nunca
+            # voltou - diferente de bloqueio generico, isso aponta pro caminho de VOLTA
+            # especificamente (rota assimetrica), nao pro caminho de ida
+            $synSentKnown = [bool]($matchedKnown | Where-Object { $_.State -eq "SynSent" })
             $sampleLog[$key] += [ordered]@{
                 time             = $sampleTime
                 connected_known  = [bool]$matchedKnown
+                synsent_known    = $synSentKnown
                 endpoints        = @($relevantConns | ForEach-Object { "$($_.LocalPort)->$($_.RemoteAddress):$($_.RemotePort) [$($_.State)]" })
             }
         }
@@ -932,6 +938,12 @@ if ($ValidateComm) {
         $windowSufficient = ($CaptureSeconds -ge ($expectedInterval * 1.5)) -or ($key -eq "agent_epo" -and $agentForced)
         $confidence = if ($validated) { "confirmado" } elseif ($windowSufficient) { "confirmado" } else { "inconclusivo" }
 
+        # SynSent preso em 2+ amostras (6s+) e prova direta, do processo REAL do agente,
+        # de que o SYN de ida saiu mas o SYN-ACK de volta nunca chegou - sinal especifico
+        # de bloqueio no caminho de VOLTA (rota assimetrica), mais preciso que so "0 hits"
+        $synSentCount = @($samples | Where-Object { $_.synsent_known }).Count
+        $returnPathSuspect = $synSentCount -ge 2
+
         $entry = [ordered]@{
             pids                    = $compPids[$key]
             samples                 = $samples
@@ -942,8 +954,14 @@ if ($ValidateComm) {
             window_sufficient       = $windowSufficient
             confidence              = $confidence
             validated               = $validated
+            synsent_sample_count    = $synSentCount
+            return_path_suspect     = $returnPathSuspect
         }
         $result.comm_validation[$key] = $entry
+
+        if ($returnPathSuspect) {
+            Write-Host "  $($comp.label): ALERTA - SYN preso em SynSent por $synSentCount amostras (~$($synSentCount * $sampleInterval)s) pro destino esperado. O agente MANDOU o pedido mas o SYN-ACK de volta nunca chegou - sinal especifico de bloqueio no CAMINHO DE VOLTA (rota assimetrica), diferente de bloqueio generico de saida." -ForegroundColor Red
+        }
 
         $forcedNote = if ($key -eq "agent_epo" -and $agentForced) { " [check-in FORCADO via cmdagent.exe - nao dependeu do ciclo natural]" } else { "" }
         if ($validated) {
