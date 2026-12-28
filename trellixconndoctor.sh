@@ -711,7 +711,13 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
         echo "${pids}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g'
     }
 
-    AGENT_PIDS=$(get_pids macmnsvc cma masvc)
+    # mfemms/mcafee.ma incluidos tambem aqui como HIPOTESE DE TESTE (mesma suspeita
+    # confirmada precisar de teste no Windows): achado em campo real que o Agente/ePO
+    # da "zero hits" mesmo com GUID OK, endpoints OK, e cmdagent -c confirmando execucao
+    # de verdade. Suspeita: a comunicacao real do Agente pode passar pelo processo host
+    # compartilhado, nao diretamente pelo processo macmnsvc/cma/masvc - mesmo padrao ja
+    # confirmado pro DXL. O match por IP conhecido do agent_epo evita contaminacao cruzada.
+    AGENT_PIDS=$(get_pids macmnsvc cma masvc mfemms mcafee.ma)
     HX_PIDS=$(get_pids xclient xclientppl mvedr mfemvedr xagt)
     DXL_PIDS=$(get_pids mfemms mcafee.ma)  # DXL roda como plugin dentro do processo do agente
 

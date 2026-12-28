@@ -719,7 +719,16 @@ if ($ValidateComm) {
         dxl       = @("dxl_broker", "dxl_broker_mqtt")
     }
     $componentProcNames = @{
-        agent_epo = @("macmnsvc", "masvc", "McAfeeFramework")
+        # mfemms (Trellix Service Controller) incluido tambem aqui como HIPOTESE DE TESTE:
+        # achado em campo real que o Agente/ePO da "zero hits" mesmo com GUID OK, todos os
+        # endpoints OK, e cmdagent /c confirmando "Refresh policy command initiated" de
+        # verdade (nao mais texto de ajuda). Suspeita: a comunicacao real do Agente pode
+        # passar pelo processo host compartilhado (mfemms), nao diretamente por macmnsvc -
+        # mesmo padrao ja confirmado pro DXL (que vive inteiramente dentro do mfemms).
+        # O match por IP conhecido do agent_epo (agent_handler/epo_saas/etc) garante que
+        # isso so conta como hit se for trafego de verdade pros destinos certos do Agente,
+        # nao contaminacao cruzada com o trafego do DXL que tambem passa por esse processo.
+        agent_epo = @("macmnsvc", "masvc", "McAfeeFramework", "mfemms")
         edr_hx    = @("xclient", "xclientppl", "mfemvedr", "xagt")
         dxl       = @("mfemms")  # DXL roda como plugin dentro do mfemms, sem processo proprio
     }
