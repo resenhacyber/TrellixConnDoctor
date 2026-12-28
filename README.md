@@ -12,7 +12,7 @@ We ran into a field case where several servers stopped reporting EDR telemetry o
 
 So we built it. While analyzing a real packet capture from a healthy agent (tshark, filtering by TLS SNI), something odd showed up: two of the ports/hosts on the official list weren't what the agent actually used. The real channel (`<tenant>-hx-agent-1.hex01.apps.xdr.trellix.com`, routed via SNI `agentMSG.` and `sfServer.`) and an on-demand file-reputation endpoint (`amcore-ens.rest.gti.trellix.com`) show up in no official documentation. That explained why "by-the-book" connectivity tests kept coming back green even when the real channel was dead.
 
-Chrystian Lopes ("Crico") and Rodrigo Leite ("Milk") tested it in parallel on real machines, Windows and Linux, and almost every bug we found came from that - service names that didn't match documentation, DXL running with no process of its own, a privilege-related false negative on Linux that only showed up when comparing a run with and without sudo. During development the project picked up the nickname TrellPCMix, after the two of them - keeping that on record here.
+With support from Chrystian Lopes ("Crico") and Rodrigo Leite ("Milk"), who tested it in parallel on real machines, Windows and Linux, almost every bug we found came from that - service names that didn't match documentation, DXL running with no process of its own, a privilege-related false negative on Linux that only showed up when comparing a run with and without sudo. During development the project picked up the nickname TrellPCMix, after the two of them - keeping that on record here.
 
 We're open-sourcing it because we think any Trellix customer benefits from a tool that proves real communication instead of guessing from symptoms - and so does Trellix itself, for faster connectivity-ticket triage.
 
@@ -65,9 +65,9 @@ If you handle Trellix/McAfee connectivity tickets, from either side of the desk,
 
 ## Credits
 
-- **Claudio Silva** - project lead ([LinkedIn](https://www.linkedin.com/in/claudiosilvagd/))
-- **Chrystian Lopes** ("Crico") - Linux field testing ([LinkedIn](https://www.linkedin.com/in/chrystianlopes-ctl/))
-- **Rodrigo Leite** ("Milk") - Windows field testing ([LinkedIn](https://www.linkedin.com/in/rodrigo-leite-60b71149))
+- **Claudio Silva** - developer ([LinkedIn](https://www.linkedin.com/in/claudiosilvagd/))
+- **Chrystian Lopes** ("Crico") - support, Linux field testing ([LinkedIn](https://www.linkedin.com/in/chrystianlopes-ctl/))
+- **Rodrigo Leite** ("Milk") - support, Windows field testing ([LinkedIn](https://www.linkedin.com/in/rodrigo-leite-60b71149))
 
 ## License
 

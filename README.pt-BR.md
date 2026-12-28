@@ -12,7 +12,7 @@ A gente passou por um caso de campo em que vários servidores pararam de reporta
 
 Resolvemos construir isso. Analisando uma captura de pacote real de um agente saudável (tshark, filtrando por SNI de TLS), apareceu algo estranho: duas portas/hosts da lista oficial não eram o que o agente de verdade usava. O canal real (`<tenant>-hx-agent-1.hex01.apps.xdr.trellix.com`, roteado via SNI `agentMSG.` e `sfServer.`) e um endpoint de reputação de arquivo sob demanda (`amcore-ens.rest.gti.trellix.com`) não aparecem em nenhum documento oficial. Isso explicava porque teste de conectividade "pela cartilha" dava tudo verde mesmo com o canal real mudo.
 
-Chrystian Lopes ("Crico") e Rodrigo Leite ("Milk") testaram em campo em paralelo, Windows e Linux, e quase todo bug achado veio de teste real em máquina real - nome de serviço diferente do documentado, DXL sem processo próprio, um falso-negativo de privilégio no Linux que só apareceu comparando execução com e sem sudo. Durante o desenvolvimento o projeto ganhou o apelido de TrellPCMix, em homenagem aos dois - fica registrado aqui.
+Com apoio de Chrystian Lopes ("Crico") e Rodrigo Leite ("Milk"), que testaram em campo em paralelo, Windows e Linux, quase todo bug achado veio de teste real em máquina real - nome de serviço diferente do documentado, DXL sem processo próprio, um falso-negativo de privilégio no Linux que só apareceu comparando execução com e sem sudo. Durante o desenvolvimento o projeto ganhou o apelido de TrellPCMix, em homenagem aos dois - fica registrado aqui.
 
 Abrimos o código porque achamos que qualquer cliente Trellix se beneficia de uma ferramenta que prova comunicação real em vez de adivinhar pelo sintoma - e a própria Trellix também, pra agilizar triagem de chamado de conectividade.
 
@@ -65,9 +65,9 @@ Se você atende chamado de conectividade Trellix/McAfee, de qualquer lado da mes
 
 ## Créditos
 
-- **Claudio Silva** - responsável pelo projeto ([LinkedIn](https://www.linkedin.com/in/claudiosilvagd/))
-- **Chrystian Lopes** ("Crico") - testes de campo no Linux ([LinkedIn](https://www.linkedin.com/in/chrystianlopes-ctl/))
-- **Rodrigo Leite** ("Milk") - testes de campo no Windows ([LinkedIn](https://www.linkedin.com/in/rodrigo-leite-60b71149))
+- **Claudio Silva** - desenvolvedor ([LinkedIn](https://www.linkedin.com/in/claudiosilvagd/))
+- **Chrystian Lopes** ("Crico") - apoio, testes de campo no Linux ([LinkedIn](https://www.linkedin.com/in/chrystianlopes-ctl/))
+- **Rodrigo Leite** ("Milk") - apoio, testes de campo no Windows ([LinkedIn](https://www.linkedin.com/in/rodrigo-leite-60b71149))
 
 ## Licença
 
