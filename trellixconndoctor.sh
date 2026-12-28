@@ -52,7 +52,7 @@
 #   SKIP_VALIDATE=true ./trellixconndoctor.sh      (pula a validacao, mais rapido)
 #
 # Projeto: TrellixConnDoctor
-# Autoria: https://github.com/resenhacyber
+# Autoria: Claudio Silva, Chrystian Lopes (Crico), Rodrigo Leite (Milk) - https://github.com/resenhacyber
 # Licenca: MIT - ver LICENSE
 
 # ---------- EXIGE ROOT / SUDO ----------

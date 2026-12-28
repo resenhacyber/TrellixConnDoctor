@@ -12,7 +12,7 @@ A gente passou por um caso de campo em que vários servidores pararam de reporta
 
 Resolvemos construir isso. Analisando uma captura de pacote real de um agente saudável (tshark, filtrando por SNI de TLS), apareceu algo estranho: duas portas/hosts da lista oficial não eram o que o agente de verdade usava. O canal real (`<tenant>-hx-agent-1.hex01.apps.xdr.trellix.com`, roteado via SNI `agentMSG.` e `sfServer.`) e um endpoint de reputação de arquivo sob demanda (`amcore-ens.rest.gti.trellix.com`) não aparecem em nenhum documento oficial. Isso explicava porque teste de conectividade "pela cartilha" dava tudo verde mesmo com o canal real mudo.
 
-Testamos em campo em paralelo, Windows e Linux, e quase todo bug achado veio de teste real em máquina real - nome de serviço diferente do documentado, DXL sem processo próprio, um falso-negativo de privilégio no Linux que só apareceu comparando execução com e sem sudo. Durante o desenvolvimento o projeto ganhou o apelido de TrellPCMix, em homenagem aos dois que testaram isso no dia a dia - fica registrado aqui.
+Chrystian Lopes ("Crico") e Rodrigo Leite ("Milk") testaram em campo em paralelo, Windows e Linux, e quase todo bug achado veio de teste real em máquina real - nome de serviço diferente do documentado, DXL sem processo próprio, um falso-negativo de privilégio no Linux que só apareceu comparando execução com e sem sudo. Durante o desenvolvimento o projeto ganhou o apelido de TrellPCMix, em homenagem aos dois - fica registrado aqui.
 
 Abrimos o código porque achamos que qualquer cliente Trellix se beneficia de uma ferramenta que prova comunicação real em vez de adivinhar pelo sintoma - e a própria Trellix também, pra agilizar triagem de chamado de conectividade.
 
