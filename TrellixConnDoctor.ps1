@@ -81,7 +81,7 @@ rapido.
 
 .NOTES
 Projeto: TrellixConnDoctor
-Autoria: equipe SOC da Bricon (https://github.com/resenhacyber)
+Autoria: https://github.com/resenhacyber
 Licenca: MIT - ver LICENSE
 Saida: console + JSON em $OutDir (padrao C:\ProgramData\trellix_diag\).
 #>
