@@ -65,9 +65,9 @@ Se você atende chamado de conectividade Trellix/McAfee, de qualquer lado da mes
 
 ## Créditos
 
-- **Claudio Silva** - desenvolvedor ([LinkedIn](https://www.linkedin.com/in/claudiosilvagd/))
-- **Chrystian Lopes** ("Crico") - apoio, testes de campo no Linux ([LinkedIn](https://www.linkedin.com/in/chrystianlopes-ctl/))
-- **Rodrigo Leite** ("Milk") - apoio, testes de campo no Windows ([LinkedIn](https://www.linkedin.com/in/rodrigo-leite-60b71149))
+- **Claudio Silva** - Dev, Especialista em Cibersegurança ([LinkedIn](https://www.linkedin.com/in/claudiosilvagd/))
+- **Chrystian Lopes** ("Crico") - Engenheiro de Segurança Sênior, apoio e testes de campo no Linux ([LinkedIn](https://www.linkedin.com/in/chrystianlopes-ctl/))
+- **Rodrigo Leite** ("Milk") - Engenheiro de Segurança Sênior, apoio e testes de campo no Windows ([LinkedIn](https://www.linkedin.com/in/rodrigo-leite-60b71149))
 
 ## Licença
 
