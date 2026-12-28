@@ -876,7 +876,11 @@ if ($ValidateComm) {
                     Write-Host "    ALERTA: a saida parece texto de AJUDA/USO, nao confirmacao de comunicacao real - o switch pode nao ter sido reconhecido (mesmo padrao de bug ja encontrado uma vez). O check-in pode NAO ter sido forcado de verdade." -ForegroundColor Red
                 }
                 $agentForced = $true
-                Start-Sleep -Seconds 3   # da tempo do handshake inicial antes de comecar a amostrar
+                # SEM sleep aqui de proposito - achado em teste real que dormir "pra dar
+                # tempo do handshake" ANTES de comecar a amostrar jogava fora exatamente a
+                # janela mais critica (logo apos o comando) que a amostragem densa (0.5s)
+                # deveria estar cobrindo. A amostragem comeca JA, imediatamente apos o
+                # cmdagent retornar, nao alguns segundos depois.
             } catch {
                 $result.agent_force_checkin = [ordered]@{ triggered = $false; error = $_.Exception.Message }
                 Write-Host "    cmdagent.exe encontrado mas falhou ao executar: $($_.Exception.Message)"

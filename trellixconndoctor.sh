@@ -765,7 +765,9 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
                 fi
                 cmdagent_output_json=$(echo "$cmdagent_output" | tr '\n' ' ' | sed 's/"/\\"/g')
                 AGENT_FORCE_CHECKIN_JSON="{\"triggered\": true, \"path\": \"$CMDAGENT_PATH\", \"stdout\": \"$cmdagent_output_json\", \"looks_like_help\": $looks_like_help}"
-                sleep 3
+                # SEM sleep aqui de proposito - dormir "pra dar tempo do handshake" ANTES
+                # de comecar a amostrar jogava fora exatamente a janela mais critica (logo
+                # apos o comando) que a amostragem densa (0.5s) deveria estar cobrindo.
             else
                 echo "    cmdagent encontrado mas falhou ao executar (pode precisar de root)"
                 AGENT_FORCE_CHECKIN_JSON="{\"triggered\": false, \"path\": \"$CMDAGENT_PATH\", \"reason\": \"falhou ao executar, pode precisar de root\"}"
