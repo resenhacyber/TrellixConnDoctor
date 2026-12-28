@@ -790,10 +790,27 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
         echo "  em tempo real abaixo podem ficar INCONCLUSIVOS em vez de confirmados."
     fi
 
+    # CRONOGRAMA ADAPTATIVO (nao mais intervalo fixo): bem denso (0.5s) nos primeiros
+    # segundos - a janela mais provavel de atividade logo apos o cmdagent forcar o
+    # check-in - depois volta pro ritmo normal (3s) pro resto da janela. Evita perder
+    # conexao de vida curta que passaria despercebida entre duas amostras de 3 em 3s.
+    DENSE_WINDOW_SECONDS=10
+    DENSE_INTERVAL=0.5
     SAMPLE_INTERVAL=3
-    NUM_SAMPLES=$(( CAPTURE_SECONDS / SAMPLE_INTERVAL ))
-    [ "$NUM_SAMPLES" -lt 1 ] && NUM_SAMPLES=1
-    echo "  Monitorando conexoes reais por ${CAPTURE_SECONDS}s (amostra a cada ${SAMPLE_INTERVAL}s, $NUM_SAMPLES amostras)..."
+    SCHEDULE=()
+    if [ "$CAPTURE_SECONDS" -le "$DENSE_WINDOW_SECONDS" ]; then
+        dense_count=$(awk -v cs="$CAPTURE_SECONDS" -v di="$DENSE_INTERVAL" 'BEGIN{printf "%d", cs/di}')
+        for ((j=0; j<dense_count; j++)); do SCHEDULE+=("$DENSE_INTERVAL"); done
+    else
+        dense_count=$(awk -v dw="$DENSE_WINDOW_SECONDS" -v di="$DENSE_INTERVAL" 'BEGIN{printf "%d", dw/di}')
+        for ((j=0; j<dense_count; j++)); do SCHEDULE+=("$DENSE_INTERVAL"); done
+        remaining=$(( CAPTURE_SECONDS - DENSE_WINDOW_SECONDS ))
+        normal_count=$(( remaining / SAMPLE_INTERVAL ))
+        for ((j=0; j<normal_count; j++)); do SCHEDULE+=("$SAMPLE_INTERVAL"); done
+    fi
+    [ "${#SCHEDULE[@]}" -eq 0 ] && SCHEDULE=("$CAPTURE_SECONDS")
+    NUM_SAMPLES="${#SCHEDULE[@]}"
+    echo "  Monitorando conexoes reais por ${CAPTURE_SECONDS}s (amostragem adaptativa: ${DENSE_INTERVAL}s nos primeiros ${DENSE_WINDOW_SECONDS}s, depois ${SAMPLE_INTERVAL}s - $NUM_SAMPLES amostras no total)..."
 
     declare -A HIT_COUNT SAMPLE_COUNT DISTINCT_ENDPOINTS SYNSENT_COUNT
     for comp in agent_epo edr_hx dxl; do
@@ -879,7 +896,7 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
             [ "$matched" = "true" ] && HIT_COUNT[$comp]=$(( HIT_COUNT[$comp] + 1 ))
             [ "$synsent_matched" = "true" ] && SYNSENT_COUNT[$comp]=$(( SYNSENT_COUNT[$comp] + 1 ))
         done
-        [ $i -lt $(( NUM_SAMPLES - 1 )) ] && sleep "$SAMPLE_INTERVAL"
+        [ $i -lt $(( NUM_SAMPLES - 1 )) ] && sleep "${SCHEDULE[$i]}"
     done
 
     echo ""

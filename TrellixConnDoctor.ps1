@@ -888,13 +888,33 @@ if ($ValidateComm) {
     }
 
     # ---- amostragem de conexao real ao longo do tempo - PROVA SEM PRECISAR DE ADMIN ----
-    # Pega snapshot das conexoes estabelecidas de cada processo a cada $sampleInterval
-    # segundos, durante $CaptureSeconds no total. Gera um log com timestamp mostrando
-    # se a conexao pro endpoint esperado persistiu, reconectou, ou nunca apareceu -
-    # evidencia documentada e reproduzivel de comunicacao real (ou de bloqueio).
+    # Pega snapshot das conexoes estabelecidas de cada processo, durante $CaptureSeconds
+    # no total. Gera um log com timestamp mostrando se a conexao pro endpoint esperado
+    # persistiu, reconectou, ou nunca apareceu - evidencia documentada e reproduzivel de
+    # comunicacao real (ou de bloqueio).
+    #
+    # CRONOGRAMA ADAPTATIVO (nao mais intervalo fixo): bem denso (0.5s) nos primeiros
+    # segundos - a janela mais provavel de atividade logo apos o cmdagent forcar o
+    # check-in - depois volta pro ritmo normal (3s) pro resto da janela. Isso evita
+    # perder uma conexao de vida curta que passaria despercebida entre duas amostras
+    # de 3 em 3 segundos (equivalente, pra esse proposito, a ficar olhando o Resource
+    # Monitor/Procmon em tempo real logo apos disparar o comando, so que automatizado).
+    $denseWindowSeconds = 10
+    $denseInterval = 0.5
     $sampleInterval = 3
-    $numSamples = [Math]::Max(1, [Math]::Floor($CaptureSeconds / $sampleInterval))
-    Write-Host "  Monitorando conexoes reais por $CaptureSeconds segundos (amostra a cada ${sampleInterval}s, $numSamples amostras)..."
+    $schedule = @()
+    $elapsed = 0.0
+    while ($elapsed -lt $denseWindowSeconds -and $elapsed -lt $CaptureSeconds) {
+        $schedule += $denseInterval
+        $elapsed += $denseInterval
+    }
+    while ($elapsed -lt $CaptureSeconds) {
+        $schedule += $sampleInterval
+        $elapsed += $sampleInterval
+    }
+    if ($schedule.Count -eq 0) { $schedule = @($CaptureSeconds) }
+    $numSamples = $schedule.Count
+    Write-Host "  Monitorando conexoes reais por $CaptureSeconds segundos (amostragem adaptativa: ${denseInterval}s nos primeiros ${denseWindowSeconds}s, depois ${sampleInterval}s - $numSamples amostras no total)..."
 
     $sampleLog = @{}
     foreach ($key in $compPids.Keys) { $sampleLog[$key] = @() }
@@ -946,7 +966,7 @@ if ($ValidateComm) {
                 endpoints        = @($relevantConns | ForEach-Object { "$($_.LocalPort)->$($_.RemoteAddress):$($_.RemotePort) [$($_.State)]" })
             }
         }
-        if ($i -lt ($numSamples - 1)) { Start-Sleep -Seconds $sampleInterval }
+        if ($i -lt ($numSamples - 1)) { Start-Sleep -Seconds $schedule[$i] }
     }
 
     foreach ($key in $compPids.Keys) {
