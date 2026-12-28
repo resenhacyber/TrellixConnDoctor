@@ -802,17 +802,33 @@ if ($ValidateComm) {
                     -RedirectStandardOutput $stdOutFile -RedirectStandardError $stdErrFile
                 $stdOut = if (Test-Path $stdOutFile) { (Get-Content $stdOutFile -Raw -ErrorAction SilentlyContinue) } else { $null }
                 $stdErr = if (Test-Path $stdErrFile) { (Get-Content $stdErrFile -Raw -ErrorAction SilentlyContinue) } else { $null }
+
+                # MONITORA a saida capturada em vez de so confiar no exit code - achamos
+                # em campo real que "/C" maiusculo (switch errado) rodava com exit code 0
+                # mas so imprimia texto de AJUDA, sem forcar nada de verdade. Essa heuristica
+                # detecta esse mesmo padrao de novo no futuro (ex: se a Trellix mudar a
+                # sintaxe outra vez numa versao nova) em vez de confiar cegamente no exit code.
+                $looksLikeHelp = $false
+                $combinedOutput = "$stdOut $stdErr"
+                if ($combinedOutput -match '(?i)usage|cmdagent\s+[/-][a-z]\s+["\\]|switch|help') {
+                    $looksLikeHelp = $true
+                }
+
                 $result.agent_force_checkin = [ordered]@{
-                    triggered    = $true
-                    path         = $cmdAgentPath
-                    triggered_at = $triggeredAt
-                    exit_code    = $proc.ExitCode
-                    stdout       = $stdOut
-                    stderr       = $stdErr
+                    triggered       = $true
+                    path            = $cmdAgentPath
+                    triggered_at    = $triggeredAt
+                    exit_code       = $proc.ExitCode
+                    stdout          = $stdOut
+                    stderr          = $stdErr
+                    looks_like_help = $looksLikeHelp
                 }
                 Write-Host "    cmdagent.exe /c executado (exit code $($proc.ExitCode))"
                 if ($stdOut) { Write-Host "    saida: $($stdOut.Trim())" }
                 if ($stdErr) { Write-Host "    erro:  $($stdErr.Trim())" -ForegroundColor Yellow }
+                if ($looksLikeHelp) {
+                    Write-Host "    ALERTA: a saida parece texto de AJUDA/USO, nao confirmacao de comunicacao real - o switch pode nao ter sido reconhecido (mesmo padrao de bug ja encontrado uma vez). O check-in pode NAO ter sido forcado de verdade." -ForegroundColor Red
+                }
                 $agentForced = $true
                 Start-Sleep -Seconds 3   # da tempo do handshake inicial antes de comecar a amostrar
             } catch {

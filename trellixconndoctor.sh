@@ -694,6 +694,7 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
     # McAfee/Trellix Agent tem CLI nativa pra forcar ASC na hora (cmdagent), em vez
     # de esperar o ciclo natural (pode ser ate 60min por padrao de fabrica).
     AGENT_FORCED="false"
+    AGENT_FORCE_CHECKIN_JSON='{"triggered": false, "reason": "cmdagent nao encontrado ou agente nao presente"}'
     if [ "$AGENT_FOUND" = "true" ] || [ -n "$AGENT_PIDS" ]; then
         CMDAGENT_PATH=""
         for p in /opt/McAfee/agent/bin/cmdagent /opt/McAfee/agent/cmdagent /opt/Trellix/agent/bin/cmdagent /opt/McAfee/cma/bin/cmdagent /opt/mcafee/agent/bin/cmdagent; do
@@ -705,12 +706,30 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
             # sao case-sensitive; no Windows o equivalente e "/c" (barra, tambem minusculo -
             # "/C" maiusculo nao e reconhecido e so imprime a ajuda, bug corrigido la)
             echo "  Forcando comunicacao imediata do Agente/ePO via $CMDAGENT_PATH -c (nao precisa esperar o ciclo de ASC)..."
-            if sudo -n "$CMDAGENT_PATH" -c >/dev/null 2>&1 || "$CMDAGENT_PATH" -c >/dev/null 2>&1; then
+            # MONITORA a saida real (stdout/stderr), nao so o exit code - achamos em campo
+            # real que o switch errado (/C maiusculo no Windows) rodava com exit code 0 mas
+            # so imprimia texto de AJUDA, sem forcar nada de verdade. Captura aqui tambem
+            # pra pegar esse mesmo padrao de bug se a sintaxe mudar de novo no futuro.
+            cmdagent_ts=$(date -u +%Y%m%d_%H%M%S)
+            cmdagent_out="$OUTDIR/cmdagent_stdout_${cmdagent_ts}.txt"
+            if sudo -n "$CMDAGENT_PATH" -c >"$cmdagent_out" 2>&1 || "$CMDAGENT_PATH" -c >"$cmdagent_out" 2>&1; then
                 AGENT_FORCED="true"
                 echo "    cmdagent -c executado"
+                cmdagent_output=$(cat "$cmdagent_out" 2>/dev/null)
+                [ -n "$cmdagent_output" ] && echo "    saida: $cmdagent_output"
+                looks_like_help="false"
+                if echo "$cmdagent_output" | grep -qiE "usage|cmdagent +[/-][a-z] +[\"\\\\]|switch|help"; then
+                    looks_like_help="true"
+                    echo "    ALERTA: a saida parece texto de AJUDA/USO, nao confirmacao de comunicacao real -"
+                    echo "    o switch pode nao ter sido reconhecido (mesmo padrao de bug ja encontrado uma vez)."
+                    echo "    O check-in pode NAO ter sido forcado de verdade."
+                fi
+                cmdagent_output_json=$(echo "$cmdagent_output" | tr '\n' ' ' | sed 's/"/\\"/g')
+                AGENT_FORCE_CHECKIN_JSON="{\"triggered\": true, \"path\": \"$CMDAGENT_PATH\", \"stdout\": \"$cmdagent_output_json\", \"looks_like_help\": $looks_like_help}"
                 sleep 3
             else
                 echo "    cmdagent encontrado mas falhou ao executar (pode precisar de root)"
+                AGENT_FORCE_CHECKIN_JSON="{\"triggered\": false, \"path\": \"$CMDAGENT_PATH\", \"reason\": \"falhou ao executar, pode precisar de root\"}"
             fi
         else
             echo "  cmdagent nao encontrado nesta maquina - Agente/ePO vai depender do ciclo natural de ASC (~60min)"
@@ -902,6 +921,7 @@ cat > "$OUTFILE" <<EOF
   },
   "comm_validation": {${COMM_VALIDATION_JSON}
   },
+  "agent_force_checkin": ${AGENT_FORCE_CHECKIN_JSON},
   "disk_free_pct": ${DISK_FREE_PCT:-null},
   "disk_low": $DISK_LOW,
   "verdict": "$VERDICT"
