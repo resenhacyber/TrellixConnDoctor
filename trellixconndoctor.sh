@@ -803,8 +803,42 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
         SYNSENT_COUNT[$comp]=0
     done
 
+    # VARREDURA SEM VIES: em vez de so olhar os PIDs que NOS adivinhamos pertencer a cada
+    # componente, tambem olha TODA conexao do sistema pra QUALQUER IP conhecido da Trellix
+    # e guarda o processo real que fez a conexao - elimina a necessidade de acertar o PID
+    # certo de antemao (achado em campo real: "Agente/ePO" deu zero hits mesmo com tudo
+    # confirmado OK por outros meios - sem essa varredura nao da pra saber se o processo
+    # monitorado e o errado ou se e falha de verdade).
+    all_known_ips=""
+    for k in "${!EP_IPS[@]}"; do all_known_ips="${all_known_ips},${EP_IPS[$k]}"; done
+    GLOBAL_SIGHTINGS=""
+
     for (( i=0; i<NUM_SAMPLES; i++ )); do
         SS_OUT=$($SUDO_PREFIX ss -tnp 2>/dev/null)
+
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            state=$(echo "$line" | awk '{print $1}')
+            remote=$(echo "$line" | awk '{print $5}')
+            [ -z "$remote" ] && continue
+            case "$remote" in
+                *:443|*:8883) : ;;
+                *) continue ;;
+            esac
+            IFS=',' read -ra all_ip_list <<< "$all_known_ips"
+            for ip in "${all_ip_list[@]}"; do
+                [ -z "$ip" ] && continue
+                if echo "$remote" | grep -qF "$ip"; then
+                    pidinfo=$(echo "$line" | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
+                    procname=$(echo "$line" | grep -oE '\(\("[^"]+"' | head -1 | tr -d '(("' )
+                    sighting="${procname:-pid-$pidinfo} -> ${remote} [${state}]"
+                    case "$GLOBAL_SIGHTINGS" in
+                        *"$sighting"*) : ;;
+                        *) GLOBAL_SIGHTINGS="${GLOBAL_SIGHTINGS}${sighting}; " ;;
+                    esac
+                fi
+            done
+        done <<< "$SS_OUT"
         for comp in agent_epo edr_hx dxl; do
             pids="${COMP_PIDS[$comp]}"
             [ -z "$pids" ] && continue
@@ -947,6 +981,17 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
             echo "nao apenas um teste de porta isolado."
         fi
     fi
+
+    # reporta a varredura sem vies - MUITO util quando um componente da zero hits pelo
+    # metodo normal: mostra se ALGUM processo (mesmo um que a gente nao esperava) fez
+    # conexao de verdade pra algum IP conhecido da Trellix durante a janela
+    echo ""
+    if [ -n "$GLOBAL_SIGHTINGS" ]; then
+        echo "  -- varredura sem vies (qualquer processo -> qualquer IP conhecido da Trellix) --"
+        echo "$GLOBAL_SIGHTINGS" | tr ';' '\n' | sed '/^ *$/d' | sed 's/^/    /'
+    else
+        echo "  -- varredura sem vies: NENHUM processo do sistema conectou a nenhum IP conhecido da Trellix durante a janela --"
+    fi
     echo "=============================================="
 fi
 
@@ -981,6 +1026,7 @@ cat > "$OUTFILE" <<EOF
   "comm_validation": {${COMM_VALIDATION_JSON}
   },
   "agent_force_checkin": ${AGENT_FORCE_CHECKIN_JSON},
+  "global_process_sightings": "$(echo "${GLOBAL_SIGHTINGS:-}" | sed 's/"/\\"/g')",
   "disk_free_pct": ${DISK_FREE_PCT:-null},
   "disk_low": $DISK_LOW,
   "verdict": "$VERDICT"

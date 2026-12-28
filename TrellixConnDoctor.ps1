@@ -899,8 +899,29 @@ if ($ValidateComm) {
     $sampleLog = @{}
     foreach ($key in $compPids.Keys) { $sampleLog[$key] = @() }
 
+    # VARREDURA SEM VIES: em vez de so olhar os PIDs que NOS adivinhamos pertencer a cada
+    # componente, tambem olha TODA conexao do sistema pra QUALQUER IP conhecido da Trellix
+    # e reporta o processo real que fez a conexao - isso elimina a necessidade de acertar
+    # o PID certo de antemao (achado em campo real: "Agente/ePO" deu zero hits mesmo com
+    # tudo confirmado OK por outros meios - suspeita de que o processo monitorado pode
+    # estar errado, sem conseguir confirmar so com a lista de PIDs pre-definida).
+    $allKnownIps = @($result.endpoints.Values | ForEach-Object { $_.dns_ips } | Where-Object { $_ } | Select-Object -Unique)
+    $globalSightings = @{}
+
     for ($i = 0; $i -lt $numSamples; $i++) {
         $sampleTime = (Get-Date).ToUniversalTime().ToString("o")
+
+        try {
+            $allConns = Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -in @(443, 8883) -and $_.RemoteAddress -in $allKnownIps }
+            foreach ($c in $allConns) {
+                $procName = try { (Get-Process -Id $c.OwningProcess -ErrorAction Stop).ProcessName } catch { "pid-$($c.OwningProcess)" }
+                $sightingKey = "$procName -> $($c.RemoteAddress)"
+                if (-not $globalSightings.ContainsKey($sightingKey)) {
+                    $globalSightings[$sightingKey] = [ordered]@{ process = $procName; pid = $c.OwningProcess; remote_address = $c.RemoteAddress; state = $c.State.ToString(); first_seen = $sampleTime }
+                }
+            }
+        } catch {}
+
         foreach ($key in $compPids.Keys) {
             $liveConns = @()
             foreach ($p in $compPids[$key]) {
@@ -981,6 +1002,21 @@ if ($ValidateComm) {
             $sugerido = $expectedInterval
             Write-Host "  $($comp.label): sem conexao observada em $CaptureSeconds s, mas intervalo esperado desse modulo e ~${expectedInterval}s - INCONCLUSIVO, nao e falha confirmada. Rode com -CaptureSeconds $sugerido para confirmar de verdade."
         }
+    }
+
+    # reporta a varredura sem vies - MUITO util quando um componente da zero hits pelo
+    # metodo normal: mostra se ALGUM processo (mesmo um que a gente nao esperava) fez
+    # conexao de verdade pra algum IP conhecido da Trellix durante a janela
+    if ($globalSightings.Count -gt 0) {
+        $result.global_process_sightings = @($globalSightings.Values)
+        Write-Host ""
+        Write-Host "  -- varredura sem vies (qualquer processo -> qualquer IP conhecido da Trellix) --"
+        foreach ($s in $globalSightings.Values) {
+            Write-Host "    $($s.process) (PID $($s.pid)) -> $($s.remote_address) [$($s.state)]"
+        }
+    } else {
+        Write-Host ""
+        Write-Host "  -- varredura sem vies: NENHUM processo do sistema conectou a nenhum IP conhecido da Trellix durante a janela --"
     }
 
     # finaliza a captura de pacotes (se estava rodando) depois que a amostragem terminou
