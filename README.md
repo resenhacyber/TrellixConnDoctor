@@ -66,8 +66,8 @@ If you handle Trellix/McAfee connectivity tickets, from either side of the desk,
 ## Credits
 
 - **Claudio Silva** - Developer, Cybersecurity Specialist ([LinkedIn](https://www.linkedin.com/in/claudiosilvagd/))
-- **Chrystian Lopes** ("Crico") - Senior Security Engineer, support and Linux field testing ([LinkedIn](https://www.linkedin.com/in/chrystianlopes-ctl/))
-- **Rodrigo Leite** ("Milk") - Senior Security Engineer, support and Windows field testing ([LinkedIn](https://www.linkedin.com/in/rodrigo-leite-60b71149))
+- **Chrystian Lopes** ("Crico") - Senior Security Analyst, support and Linux field testing ([LinkedIn](https://www.linkedin.com/in/chrystianlopes-ctl/))
+- **Rodrigo Leite** ("Milk") - Senior Security Analyst, support and Windows field testing ([LinkedIn](https://www.linkedin.com/in/rodrigo-leite-60b71149))
 
 ## License
 
