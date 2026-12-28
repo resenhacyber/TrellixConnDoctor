@@ -1,72 +1,74 @@
 # TrellixConnDoctor
 
-**Diagnóstico nativo e sem dependências de comunicação do agente Trellix/McAfee ePO SaaS.**
+*[Leia em Português](README.pt-BR.md)*
 
-Roda local na máquina afetada — sem instalar nada, um único comando, Windows ou Linux — e responde a pergunta que mais importa quando um endpoint "sumiu" do console: **é falha de sistema operacional, ou é bloqueio de rede real?** E, indo além de qualquer ferramenta disponível hoje: **o agente está realmente trocando pacote com o destino certo, agora, ou só parece estar?**
+**Native, zero-dependency connectivity diagnostic for the Trellix/McAfee ePO SaaS agent.**
+
+Runs locally on the affected machine — no install, a single command, Windows or Linux — and answers the question that matters most when an endpoint "disappears" from the console: **is this an OS failure, or a real network block?** And it goes one step further than any tool available today: **is the agent actually exchanging packets with the right destination right now, or does it only look like it is?**
 
 ---
 
-## A história por trás
+## The story behind it
 
-Isso nasceu de um incidente real: 108 servidores de um cliente (ambiente governamental) pararam de reportar telemetria EDR de uma hora pra outra, sem nenhum erro óbvio. A primeira pergunta de qualquer SOC nessa hora é "é rede ou é o agente?" — e a resposta oficial da Trellix pra essa pergunta é só uma lista de portas e URLs num artigo de KB (000010077) e num doc de allow-list (EDRF). Não existe ferramenta nenhuma, de nenhum vendor de EDR, que realmente testa essa lista a partir do endpoint e confirma comunicação de verdade.
+This started from a real incident: 108 servers belonging to a client (a government environment) stopped reporting EDR telemetry within minutes, with no obvious error. The first question any SOC asks in that moment is "is it network, or is it the agent?" — and Trellix's official answer to that question is just a list of ports and URLs in a KB article (000010077) and an allow-list doc (EDRF). No tool, from any EDR vendor, actually tests that list from the endpoint and confirms real communication.
 
-Então construímos uma. E no meio do processo, analisando uma captura de pacote real (`tshark`, filtrando por SNI de TLS) de um agente saudável, descobrimos que **duas das portas/hosts documentados oficialmente não eram usados pelo agente real** — o canal de verdade (`<tenant>-hx-agent-1.hex01.apps.xdr.trellix.com`, roteado via SNI `agentMSG.` e `sfServer.`) e um endpoint de reputação de arquivo sob demanda (`amcore-ens.rest.gti.trellix.com`) não estão em nenhum documento oficial da Trellix. Isso explicava por que testes de conectividade "por documentação" vinham dando falso-positivo de saúde mesmo quando o canal real estava mudo.
+So we built one. And partway through, while analyzing a real packet capture (`tshark`, filtering by TLS SNI) from a healthy agent, we discovered that **two of the officially documented ports/hosts were not what the real agent actually used** — the real channel (`<tenant>-hx-agent-1.hex01.apps.xdr.trellix.com`, routed via SNI `agentMSG.` and `sfServer.`) and an on-demand file-reputation endpoint (`amcore-ens.rest.gti.trellix.com`) appear in no official Trellix documentation. That explained why "by-the-book" connectivity tests kept reporting healthy even when the real channel was silent.
 
-O projeto foi construído e testado em campo por uma dupla de engenheiros testando em paralelo Windows e Linux — cada bug achado (nomes de serviço diferentes do documentado, DXL sem processo próprio, falso-negativo de privilégio no Linux) veio de teste real em máquina real, não de suposição. Internamente, durante o desenvolvimento, o projeto foi carinhosamente apelidado de **TrellPCMix** em homenagem a essa dupla — mantemos isso registrado aqui como parte da história, mesmo com o nome público sendo mais descritivo.
+The project was built and field-tested by a pair of engineers testing Windows and Linux in parallel — every bug found (service names different from documentation, DXL running with no process of its own, a privilege-related false negative on Linux) came from real testing on real machines, not assumption. Internally, during development, the project was affectionately nicknamed **TrellPCMix** in honor of that pair — we keep that on record here as part of the story, even though the public name is more descriptive.
 
-Publicamos isso em código aberto porque achamos que qualquer cliente Trellix do mundo — e a própria engenharia/suporte da Trellix, pra triagem mais rápida de chamados de conectividade — se beneficia de uma ferramenta que prova comunicação real em vez de inferir a partir de sintomas.
+We're open-sourcing this because we believe any Trellix customer in the world — and Trellix's own engineering/support teams, for faster connectivity-ticket triage — benefits from a tool that proves real communication instead of inferring it from symptoms.
 
-## O que faz
+## What it does
 
-1. **Componentes locais** (Agente/ePO, EDR/HX, DXL Client): presença via serviço, processo OU arquivo instalado (vários desses componentes rodam sem serviço/processo próprio — DXL é um plugin carregado dentro do processo principal do agente, por exemplo).
-2. **Endpoints de nuvem**: DNS, TCP e validação REAL de cadeia de certificado TLS (não aceita qualquer certificado — isso mascararia um MITM/proxy de inspeção real) para todos os endpoints documentados oficialmente (KB 000010077 + EDRF) **mais** os dois endpoints não-documentados descobertos via análise de pacote.
-3. **Validação de comunicação REAL** (ligada por padrão): acha o processo real de cada componente, correlaciona com as conexões de rede ativas dele ao longo de uma janela de tempo, e só declara falha confirmada se a janela for maior que o intervalo de check-in típico daquele módulo — evitando falso alarme por teste curto demais. Força check-in imediato do Agente/ePO via `cmdagent` pra não depender do ciclo natural (até 60min por padrão de fábrica).
-4. **Detecção automática de tenant**: sem lista pré-cadastrada de clientes — lê o código de tenant Trellix SaaS (padrão `hex` + 6 caracteres) direto dos arquivos do agente já instalado. Funciona em qualquer tenant do mundo, inclusive em máquina de teste fora de domínio.
-5. **Captura de pacote (pcap)** automática em qualquer endpoint que falhar, pra evidência auditável no Wireshark.
+1. **Local components** (Agent/ePO, EDR/HX, DXL Client): presence via service, process, OR installed file (several of these components run with no service/process of their own — DXL is a plugin loaded inside the agent's main process, for example).
+2. **Cloud endpoints**: DNS, TCP, and REAL TLS certificate-chain validation (does not accept any certificate — that would mask a real MITM/inspection proxy) for every officially documented endpoint (KB 000010077 + EDRF) **plus** the two undocumented endpoints discovered through packet analysis.
+3. **REAL communication validation** (on by default): finds the real process for each component, correlates it against its active network connections over a time window, and only declares a confirmed failure if the window exceeds that module's typical check-in interval — avoiding false alarms from a test window that's just too short. Forces an immediate Agent/ePO check-in via `cmdagent` so it doesn't have to wait on the natural cycle (up to 60 min by factory default).
+4. **Automatic tenant detection**: no pre-registered customer list — reads the Trellix SaaS tenant code (`hex` + 6 characters pattern) directly from the already-installed agent's files. Works on any tenant worldwide, including a test machine outside any domain.
+5. **Automatic packet capture (pcap)** on any endpoint that fails, for auditable Wireshark evidence.
 
-## Requisitos
+## Requirements
 
-- **Windows**: PowerShell, executado **como Administrador** (necessário para captura de pacote via `pktmon`).
-- **Linux**: bash, `root` ou `sudo` sem senha configurado (necessário para `tcpdump` e para correlação real de PID↔socket via `ss -tnp`, que no Linux não enxerga processos de outro usuário sem privilégio elevado).
+- **Windows**: PowerShell, run **as Administrator** (required for packet capture via `pktmon`).
+- **Linux**: bash, `root` or passwordless `sudo` configured (required for `tcpdump`, and for real PID↔socket correlation via `ss -tnp`, which on Linux cannot see another user's processes without elevated privilege).
 
-Rodar sem privilégio elevado é bloqueado de propósito — preferimos parar com instrução clara a dar um resultado parcial que pareça completo.
+Running without elevated privilege is blocked on purpose — we'd rather stop with a clear instruction than return a partial result that looks complete.
 
-## Uso
+## Usage
 
 ### Windows
 ```powershell
-.\TrellixConnDoctor.ps1                                          # comando principal - auto-detecta tudo, ~60s
-.\TrellixConnDoctor.ps1 -TenantCode hexabc123                     # força tenant específico
-.\TrellixConnDoctor.ps1 -Region eu001 -SocRegion eu-central-1     # força região (Frankfurt neste exemplo)
-.\TrellixConnDoctor.ps1 -CaptureSeconds 300                       # monitora comunicação real por mais tempo
-.\TrellixConnDoctor.ps1 -SkipValidateComm                         # pula a validação de comunicação, mais rápido
+.\TrellixConnDoctor.ps1                                          # main command - auto-detects everything, ~60s
+.\TrellixConnDoctor.ps1 -TenantCode hexabc123                     # force a specific tenant
+.\TrellixConnDoctor.ps1 -Region eu001 -SocRegion eu-central-1     # force a region (Frankfurt in this example)
+.\TrellixConnDoctor.ps1 -CaptureSeconds 300                       # monitor real communication for longer
+.\TrellixConnDoctor.ps1 -SkipValidateComm                         # skip communication validation, faster
 ```
 
 ### Linux
 ```bash
-sudo ./trellixconndoctor.sh                                   # comando principal - auto-detecta tudo, ~60s
-sudo TENANT_CODE=hexabc123 ./trellixconndoctor.sh              # força tenant específico
-sudo ./trellixconndoctor.sh <hx_host> 443 eu001 eu-central-1   # força host/porta/região manualmente
-sudo CAPTURE_SECONDS=300 ./trellixconndoctor.sh                # monitora comunicação real por mais tempo
-sudo SKIP_VALIDATE=true ./trellixconndoctor.sh                 # pula a validação de comunicação, mais rápido
+sudo ./trellixconndoctor.sh                                   # main command - auto-detects everything, ~60s
+sudo TENANT_CODE=hexabc123 ./trellixconndoctor.sh              # force a specific tenant
+sudo ./trellixconndoctor.sh <hx_host> 443 eu001 eu-central-1   # force host/port/region manually
+sudo CAPTURE_SECONDS=300 ./trellixconndoctor.sh                # monitor real communication for longer
+sudo SKIP_VALIDATE=true ./trellixconndoctor.sh                 # skip communication validation, faster
 ```
 
-Saída: console colorido + JSON estruturado (`C:\ProgramData\trellix_diag\` no Windows, `/var/log/trellix_diag/` ou `/tmp/trellix_diag/` no Linux).
+Output: colorized console + structured JSON (`C:\ProgramData\trellix_diag\` on Windows, `/var/log/trellix_diag/` or `/tmp/trellix_diag/` on Linux).
 
-## Para engenheiros de suporte/triagem
+## For support/triage engineers
 
-Se você atende chamados de conectividade Trellix/McAfee (seja no lado do cliente ou dentro da própria Trellix), pedir pro usuário rodar este script e colar o JSON de saída dá, numa única execução: estado de todos os 3 componentes locais, estado de todos os endpoints de nuvem com validação real de TLS, e prova (ou refutação) de comunicação real — sem ida-e-volta de pedir pra rodar `telnet`/`Test-NetConnection` endpoint por endpoint.
+If you handle Trellix/McAfee connectivity tickets (whether on the customer side or inside Trellix itself), asking the user to run this script and paste the JSON output gives you, in a single run: the status of all 3 local components, the status of every cloud endpoint with real TLS validation, and proof (or refutation) of real communication — without the back-and-forth of asking them to run `telnet`/`Test-NetConnection` endpoint by endpoint.
 
-## Limitações conhecidas
+## Known limitations
 
-- A correlação de comunicação real depende do processo do agente estar com nome/PID reconhecível pelo SO no momento da execução.
-- O endpoint de mensageria HX (`hx_agent_msg`) foi confirmado por engenharia reversa de tráfego real, não por documentação oficial — pode variar entre versões futuras do agente Trellix. Reporte via issue se parar de bater.
-- Requer execução privilegiada (ver Requisitos) — por design, não por limitação de implementação.
+- Real-communication correlation depends on the agent's process having a name/PID the OS can recognize at run time.
+- The HX messaging endpoint (`hx_agent_msg`) was confirmed through reverse engineering of real traffic, not official documentation — it may change across future Trellix agent versions. Please open an issue if it stops matching.
+- Requires privileged execution (see Requirements) — by design, not as an implementation limitation.
 
-## Licença
+## License
 
-MIT — ver [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
 
-## Aviso
+## Disclaimer
 
-Projeto independente, não afiliado nem endossado pela Trellix/Musarubra. Construído a partir de documentação pública oficial (KB 000010077, EDRF) e engenharia reversa de tráfego de rede real para fins de diagnóstico.
+Independent project, not affiliated with or endorsed by Trellix/Musarubra. Built from official public documentation (KB 000010077, EDRF) and reverse engineering of real network traffic for diagnostic purposes.
