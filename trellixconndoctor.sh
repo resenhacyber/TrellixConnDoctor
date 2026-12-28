@@ -311,6 +311,24 @@ if [ -n "$HX_AGENT_HOST" ]; then
     EP_DEFS+=("hx_agent_msg|HX Agent Message Bus (agentMSG) - CRITICO - nao documentado oficialmente, canal real confirmado via captura de pacotes|${HX_AGENT_HOST}|443|agentMSG.${HX_AGENT_HOST}")
 fi
 
+# IPv6 "ligado mas sem rota de verdade" (comum atras de firewall corporativo que derruba
+# pacote v6 sem responder) pode fazer o teste gastar todo o timeout tentando o endereco
+# errado e nunca chegar a testar o IPv4 que funcionaria - dando falso "REDE - falha" num
+# endpoint saudavel. Resolvemos os IPs e preferimos conectar pelo IPv4 explicitamente em
+# vez de deixar o resolver do SO escolher a familia sozinho.
+get_preferred_ip() {
+    # $1 = lista de IPs separada por virgula (dns_ips). Primeiro IPv4 encontrado, ou o
+    # primeiro IP da lista se nao tiver IPv4 nenhum.
+    local ips="$1" ip
+    IFS=',' read -ra _ip_list <<< "$ips"
+    for ip in "${_ip_list[@]}"; do
+        case "$ip" in
+            *.*.*.*) [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && { echo "$ip"; return; } ;;
+        esac
+    done
+    echo "${_ip_list[0]:-}"
+}
+
 declare -A EP_STATUS EP_DNS EP_TCP EP_TLS EP_CAPPATH EP_IPS
 
 for def in "${EP_DEFS[@]}"; do
@@ -322,14 +340,20 @@ for def in "${EP_DEFS[@]}"; do
     dns_ips=$(getent hosts "$host" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ',' | sed 's/,$//')
     dns_resolved="false"; [ -n "$dns_ips" ] && dns_resolved="true"
 
+    # conecta pelo IP preferido (IPv4 primeiro) em vez do hostname - evita o resolver
+    # escolher sozinho uma familia sem rota de verdade
+    connect_target="$host"
+    [ "$dns_resolved" = "true" ] && connect_target=$(get_preferred_ip "$dns_ips")
+    [ -z "$connect_target" ] && connect_target="$host"
+
     tcp_connected="false"
-    if timeout 5 bash -c "echo > /dev/tcp/$host/$port" 2>/dev/null; then
+    if timeout 5 bash -c "echo > /dev/tcp/$connect_target/$port" 2>/dev/null; then
         tcp_connected="true"
     fi
 
     tls_ok="false"; tls_err=""
     if [ "$tcp_connected" = "true" ] && command -v openssl >/dev/null 2>&1; then
-        tls_out=$(echo | timeout 8 openssl s_client -connect "${host}:${port}" -servername "$sni" 2>&1)
+        tls_out=$(echo | timeout 8 openssl s_client -connect "${connect_target}:${port}" -servername "$sni" 2>&1)
         if echo "$tls_out" | grep -q "Verify return code: 0"; then
             tls_ok="true"
         else
@@ -366,7 +390,7 @@ for def in "${EP_DEFS[@]}"; do
 
     cap_path=""
     if [[ "$status" != OK* ]]; then
-        cap_result=$(capture_failure "$host" "$port" "$key" "$dns_ips")
+        cap_result=$(capture_failure "$connect_target" "$port" "$key" "$dns_ips")
         cap_status=$(echo "$cap_result" | cut -d'|' -f1)
         cap_path=$(echo "$cap_result" | cut -d'|' -f2-)
         if [ "$cap_status" = "ok" ]; then
