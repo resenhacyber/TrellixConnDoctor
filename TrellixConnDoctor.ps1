@@ -562,23 +562,61 @@ if ($ValidateComm) {
     # Communication) na hora, sem esperar o ciclo natural (pode ser ate 60min por
     # padrao de fabrica). Isso resolve o problema de "preciso de resposta agora,
     # nao em 1 hora" - dispara o check-in e confere o resultado em segundos.
-    $cmdAgentPaths = @(
-        "C:\Program Files\McAfee\Agent\x86\cmdagent.exe",
-        "C:\Program Files\McAfee\Agent\cmdagent.exe",
-        "C:\Program Files (x86)\McAfee\Agent\cmdagent.exe",
-        "C:\Program Files\Trellix\Agent\x86\cmdagent.exe",
-        "C:\Program Files\Trellix\Agent\cmdagent.exe"
-    )
-    $cmdAgentPath = $cmdAgentPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+    # Dinamico: acha o cmdagent.exe no mesmo diretorio do processo do agente que esta
+    # REALMENTE rodando agora, em vez de so uma lista fixa de caminhos conhecidos -
+    # funciona em qualquer versao/layout de instalacao, nao so nos ja vistos antes.
+    $cmdAgentPath = $null
+    $agentProcName = $result.components['agent_epo'].process_name
+    if ($agentProcName) {
+        try {
+            $agentProc = Get-Process -Name $agentProcName -ErrorAction Stop | Where-Object { $_.Path } | Select-Object -First 1
+            if ($agentProc) {
+                $agentDir = Split-Path -Parent $agentProc.Path
+                $found = Get-ChildItem -Path $agentDir -Filter "cmdagent.exe" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($found) { $cmdAgentPath = $found.FullName }
+            }
+        } catch {}
+    }
+    # fallback: caminhos de instalacao padrao, caso a deteccao dinamica acima nao ache nada
+    # (ex: agente nao esta rodando agora, so instalado)
+    if (-not $cmdAgentPath) {
+        $cmdAgentPaths = @(
+            "C:\Program Files\McAfee\Agent\x86\cmdagent.exe",
+            "C:\Program Files\McAfee\Agent\cmdagent.exe",
+            "C:\Program Files (x86)\McAfee\Agent\cmdagent.exe",
+            "C:\Program Files\Trellix\Agent\x86\cmdagent.exe",
+            "C:\Program Files\Trellix\Agent\cmdagent.exe"
+        )
+        $cmdAgentPath = $cmdAgentPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+    }
     $agentForced = $false
 
     if ($result.components['agent_epo'].present) {
         if ($cmdAgentPath) {
             Write-Host "  Forcando comunicacao imediata do Agente/ePO via cmdagent.exe /C (nao precisa esperar o ciclo de ASC)..."
+            # captura a saida REAL do cmdagent.exe (stdout/stderr), nao so o exit code -
+            # exit code 0 so confirma que o processo rodou e saiu limpo, nao que a
+            # comunicacao de verdade aconteceu; a saida de texto pode ter essa resposta
+            $ts = Get-Date -Format yyyyMMdd_HHmmss
+            $stdOutFile = Join-Path $OutDir "cmdagent_stdout_$ts.txt"
+            $stdErrFile = Join-Path $OutDir "cmdagent_stderr_$ts.txt"
             try {
-                $proc = Start-Process -FilePath $cmdAgentPath -ArgumentList "/C" -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
-                $result.agent_force_checkin = [ordered]@{ triggered = $true; path = $cmdAgentPath; exit_code = $proc.ExitCode }
+                $triggeredAt = (Get-Date).ToUniversalTime().ToString("o")
+                $proc = Start-Process -FilePath $cmdAgentPath -ArgumentList "/C" -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop `
+                    -RedirectStandardOutput $stdOutFile -RedirectStandardError $stdErrFile
+                $stdOut = if (Test-Path $stdOutFile) { (Get-Content $stdOutFile -Raw -ErrorAction SilentlyContinue) } else { $null }
+                $stdErr = if (Test-Path $stdErrFile) { (Get-Content $stdErrFile -Raw -ErrorAction SilentlyContinue) } else { $null }
+                $result.agent_force_checkin = [ordered]@{
+                    triggered    = $true
+                    path         = $cmdAgentPath
+                    triggered_at = $triggeredAt
+                    exit_code    = $proc.ExitCode
+                    stdout       = $stdOut
+                    stderr       = $stdErr
+                }
                 Write-Host "    cmdagent.exe /C executado (exit code $($proc.ExitCode))"
+                if ($stdOut) { Write-Host "    saida: $($stdOut.Trim())" }
+                if ($stdErr) { Write-Host "    erro:  $($stdErr.Trim())" -ForegroundColor Yellow }
                 $agentForced = $true
                 Start-Sleep -Seconds 3   # da tempo do handshake inicial antes de comecar a amostrar
             } catch {
