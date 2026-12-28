@@ -492,11 +492,19 @@ for def in "${EP_DEFS[@]}"; do
     fi
 
     tls_ok="false"; tls_err=""; cert_issuer=""
+    handshake_stage="nenhuma_resposta_tls"; tls_cipher=""
     if [ "$tcp_connected" = "true" ] && command -v openssl >/dev/null 2>&1; then
         tls_out=$(echo | timeout 8 openssl s_client -connect "${connect_target}:${port}" -servername "$sni" 2>&1)
         cert_issuer=$(echo "$tls_out" | grep -o 'issuer=.*' | head -1 | sed 's/^issuer=//')
+        # ate onde o handshake chegou - "subject=" so aparece se um certificado real foi
+        # recebido do outro lado, ou seja, alguem respondeu de verdade ao ClientHello
+        if echo "$tls_out" | grep -q '^subject='; then
+            handshake_stage="certificado_recebido_mas_nao_validado"
+        fi
+        tls_cipher=$(echo "$tls_out" | grep -oE 'Cipher *: *[A-Za-z0-9_-]+' | head -1)
         if echo "$tls_out" | grep -q "Verify return code: 0"; then
             tls_ok="true"
+            handshake_stage="completo"
         else
             tls_err=$(echo "$tls_out" | grep -iE 'error|verify return code' | tail -3 | tr '\n' ';')
         fi
@@ -534,9 +542,34 @@ for def in "${EP_DEFS[@]}"; do
         mitm_warning=$(check_cert_issuer "$cert_issuer")
     fi
 
+    # ATRIBUICAO: sintetiza os sinais ja coletados (DNS, categoria de falha TCP, ate onde
+    # o handshake TLS chegou) num veredito explicito de ONDE o problema provavelmente esta -
+    # rede do cliente, lado Trellix, ou indeterminado. Isso e o que realmente prova pro time
+    # de rede do cliente se o bloqueio e deles ou nao, em vez de so "nao conectou".
+    attribution=""
+    if [[ "$status" != OK* ]]; then
+        if [ "$dns_resolved" = "false" ]; then
+            attribution="REDE DO CLIENTE (provavel) - resolucao de DNS nunca funcionou, a tentativa de conexao nem comecou. Verificar servidor DNS configurado na maquina/rede."
+        elif [ "$tcp_fail_category" = "timeout" ]; then
+            attribution="REDE DO CLIENTE (provavel) - pacote SYN nao teve NENHUMA resposta (nem aceite nem recusa) - sinal classico de firewall/proxy derrubando o pacote silenciosamente antes de alcancar a Trellix. Confirmar com o traceroute/pcap anexado onde o pacote para de responder."
+        elif [ "$tcp_fail_category" = "rst" ]; then
+            attribution="INDETERMINADO - alguem respondeu ATIVAMENTE recusando a conexao (RST). Pode ser firewall do cliente bloqueando com regra explicita, OU o proprio servidor Trellix recusando por sobrecarga/manutencao. O traceroute anexado ajuda a ver se o RST veio de dentro da rede do cliente ou ja veio de longe (lado Trellix)."
+        elif [ "$tcp_fail_category" = "unreachable" ]; then
+            attribution="REDE DO CLIENTE (provavel) - sem rota de rede nenhuma pro destino. Verificar tabela de rotas/gateway padrao da maquina."
+        elif [ "$handshake_stage" = "nenhuma_resposta_tls" ]; then
+            attribution="INDETERMINADO/REDE DO CLIENTE (provavel) - TCP conectou (handshake de rede OK) mas o handshake TLS nunca trocou nem o certificado - sinal de proxy/inspecao SSL interceptando no meio do caminho (rede do cliente) ou firewall de camada de aplicacao bloqueando especificamente HTTPS/TLS pra este destino."
+        elif [ "$handshake_stage" = "certificado_recebido_mas_nao_validado" ]; then
+            attribution="ALCANCAMOS UM SERVIDOR (confirmado - recebemos certificado real e trocamos handshake TLS), mas a cadeia nao validou. Isso prova que a rede ATE AQUI funciona - o problema e de confianca/certificado, que pode ser: (a) o servidor que respondeu NAO e a Trellix de verdade (MITM/proxy no meio - ver aviso de emissor acima), ou (b) skew de relogio na maquina. Nao e bloqueio de rede classico."
+        else
+            attribution="INDETERMINADO - revisar detalhes manualmente (pcap/traceroute anexados)."
+        fi
+    fi
+
     echo "  $label ($host): DNS=$dns_resolved TCP=$tcp_connected TLS=$tls_ok  =>  $status"
     [ -n "$reverse_dns" ] && echo "    PTR reverso: $reverse_dns"
     [ -n "$mitm_warning" ] && echo "    $mitm_warning"
+    [ -n "$tls_cipher" ] && echo "    $tls_cipher"
+    [ -n "$attribution" ] && echo "    ATRIBUICAO: $attribution"
 
     cap_path=""
     if [[ "$status" != OK* ]]; then

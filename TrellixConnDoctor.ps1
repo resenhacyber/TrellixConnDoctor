@@ -612,6 +612,11 @@ foreach ($ep in $ENDPOINTS) {
             $epResult.tls_protocol     = $sslStream.SslProtocol.ToString()
             $epResult.tls_cert_subject = $sslStream.RemoteCertificate.Subject
             $epResult.tls_cert_issuer  = $sslStream.RemoteCertificate.Issuer
+            # cifra/algoritmos negociados - prova adicional de ate onde o handshake
+            # chegou (negociar cifra exige ter trocado ClientHello/ServerHello de verdade)
+            $epResult.tls_cipher       = "$($sslStream.CipherAlgorithm) ($($sslStream.CipherStrength) bits)"
+            $epResult.tls_key_exchange = "$($sslStream.KeyExchangeAlgorithm) ($($sslStream.KeyExchangeStrength) bits)"
+            $epResult.handshake_stage  = "completo"
             $sslStream.Close()
             $client.Close()
         } catch {
@@ -619,7 +624,17 @@ foreach ($ep in $ENDPOINTS) {
             if ($script:lastSeenPolicyErrors -and $script:lastSeenPolicyErrors -ne [System.Net.Security.SslPolicyErrors]::None) {
                 $tlsError = "$($script:lastSeenPolicyErrors) ($tlsError)"
             }
-            if ($script:lastSeenCert) { $epResult.tls_cert_subject = $script:lastSeenCert.Subject }
+            # ate onde o handshake chegou, pra atribuir a causa corretamente: se recebemos
+            # certificado (callback de validacao foi chamado), o servidor respondeu de
+            # verdade - a falha e de confianca/validacao, nao de rede. Se NUNCA recebemos
+            # certificado, o handshake nem comecou direito - sinal mais forte de bloqueio
+            # no meio do caminho (rede) do que de problema no servidor em si.
+            if ($script:lastSeenCert) {
+                $epResult.tls_cert_subject = $script:lastSeenCert.Subject
+                $epResult.handshake_stage  = "certificado_recebido_mas_nao_validado"
+            } else {
+                $epResult.handshake_stage  = "nenhuma_resposta_tls"
+            }
         }
     }
     $epResult.tls_handshake_ok = $tlsOk
@@ -652,6 +667,28 @@ foreach ($ep in $ENDPOINTS) {
     if ($tlsOk -and -not $isPinnedPki) {
         $issuerWarning = Test-CertIssuerTrust -Issuer $epResult.tls_cert_issuer
         if ($issuerWarning) { $epResult.mitm_warning = $issuerWarning }
+    }
+
+    # ATRIBUICAO: sintetiza os sinais ja coletados (DNS, categoria de falha TCP, ate onde
+    # o handshake TLS chegou) num veredito explicito de ONDE o problema provavelmente esta -
+    # rede do cliente, lado Trellix, ou indeterminado. Isso e o que realmente prova pro time
+    # de rede do cliente se o bloqueio e deles ou nao, em vez de so "nao conectou".
+    if (-not $epResult.status.StartsWith("OK")) {
+        $epResult.attribution = if (-not $epResult.dns_resolved) {
+            "REDE DO CLIENTE (provavel) - resolucao de DNS nunca funcionou, a tentativa de conexao nem comecou. Verificar servidor DNS configurado na maquina/rede."
+        } elseif ($tcpFailCategory -eq "timeout") {
+            "REDE DO CLIENTE (provavel) - pacote SYN nao teve NENHUMA resposta (nem aceite nem recusa) - sinal classico de firewall/proxy derrubando o pacote silenciosamente antes de alcancar a Trellix. Confirmar com o traceroute/pcap anexado onde o pacote para de responder."
+        } elseif ($tcpFailCategory -eq "rst") {
+            "INDETERMINADO - alguem respondeu ATIVAMENTE recusando a conexao (RST). Pode ser firewall do cliente bloqueando com regra explicita, OU o proprio servidor Trellix recusando por sobrecarga/manutencao. O traceroute anexado ajuda a ver se o RST veio de dentro da rede do cliente ou ja veio de longe (lado Trellix)."
+        } elseif ($tcpFailCategory -eq "unreachable") {
+            "REDE DO CLIENTE (provavel) - sem rota de rede nenhuma pro destino. Verificar tabela de rotas/gateway padrao da maquina."
+        } elseif ($epResult.handshake_stage -eq "nenhuma_resposta_tls") {
+            "INDETERMINADO/REDE DO CLIENTE (provavel) - TCP conectou (handshake de rede OK) mas o handshake TLS nunca trocou nem o certificado - sinal de proxy/inspecao SSL interceptando no meio do caminho (rede do cliente) ou firewall de camada de aplicacao bloqueando especificamente HTTPS/TLS pra este destino."
+        } elseif ($epResult.handshake_stage -eq "certificado_recebido_mas_nao_validado") {
+            "ALCANÇAMOS UM SERVIDOR (confirmado - recebemos certificado real e trocamos handshake TLS), mas a cadeia nao validou. Isso prova que a rede ATE AQUI funciona - o problema e de confianca/certificado, que pode ser: (a) o servidor que respondeu NAO e a Trellix de verdade (MITM/proxy no meio - ver 'mitm_warning' e o emissor do certificado), ou (b) skew de relogio na maquina. Nao e bloqueio de rede classico."
+        } else {
+            "INDETERMINADO - revisar detalhes manualmente (pcap/traceroute anexados)."
+        }
     }
 
     # endpoint com falha -> captura de pacotes + traceroute automaticos (evidencia de
@@ -1039,6 +1076,8 @@ foreach ($key in $result.endpoints.Keys) {
     if ($ep.reverse_dns) { Write-Host "    PTR reverso: $($ep.reverse_dns)" }
     if ($ep.effective_proxy -and $ep.effective_proxy -ne "direto (sem proxy)") { Write-Host "    proxy efetivo pra este dominio: $($ep.effective_proxy)" }
     if ($ep.mitm_warning) { Write-Host "    $($ep.mitm_warning)" -ForegroundColor Yellow }
+    if ($ep.tls_cipher) { Write-Host "    cifra negociada: $($ep.tls_cipher) | troca de chave: $($ep.tls_key_exchange)" }
+    if ($ep.attribution) { Write-Host "    ATRIBUICAO: $($ep.attribution)" -ForegroundColor Magenta }
     if ($ep.traceroute) { Write-Host "    traceroute: $($ep.traceroute -join ' -> ')" }
     if ($ep.packet_capture) {
         if ($ep.packet_capture.captured) {
