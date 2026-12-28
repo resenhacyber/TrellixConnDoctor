@@ -1,0 +1,709 @@
+#!/bin/bash
+# trellixconndoctor.sh
+#
+# Diagnostico de comunicacao do agente Trellix/McAfee ePO SaaS - roda LOCAL na
+# maquina afetada (Linux), sem instalar nada, sem precisar de root para o
+# nucleo da checagem.
+#
+# Cobre os 3 componentes locais tipicos de um endpoint Trellix (Agente/ePO,
+# EDR/HX, DXL Client) e os endpoints de nuvem documentados oficialmente:
+#   - KB 000010077 "Ports and URLs needed for Trellix ePolicy Orchestrator -
+#     SaaS communication through firewalls"
+#   - EDRF "Network ports and URL allow list"
+#
+# Separa falha de SISTEMA OPERACIONAL (servico parado, disco cheio) de falha
+# de REDE (DNS, TCP, TLS, proxy) - por componente e por endpoint. Depois vai
+# um passo alem: valida COMUNICACAO REAL, correlacionando o processo de cada
+# componente com suas conexoes de rede ATIVAS ao longo de uma janela de
+# tempo, em vez de so testar se a porta abre.
+#
+# Inclui dois endpoints que NAO estao em nenhuma documentacao oficial da
+# Trellix, descobertos de forma empirica analisando captura de pacote real
+# de um agente saudavel (tshark, filtrando por SNI de TLS): o canal real de
+# mensageria do agente HX (host "<tenant>-hx-agent-1.hex01.apps.xdr.trellix.com",
+# SNI "agentMSG.<...>" e "sfServer.<...>") e o endpoint de reputacao de
+# arquivo sob demanda AMCore/GTI ("amcore-ens.rest.gti.trellix.com"). O
+# primeiro usa certificado de PKI propria da Trellix/FireEye (nao fecha
+# cadeia com CA publica por design - tratado como OK, nao como falha de
+# rede); o segundo usa certificado publico normal.
+#
+# Deteccao automatica de tenant: le arquivos de config/log do proprio agente
+# ja instalado (funciona mesmo em maquina de teste fora do dominio, contanto
+# que o sensor esteja instalado) procurando o padrao de codigo de tenant
+# Trellix SaaS ("hex" + 6 caracteres alfanumericos - ex: hexabc123). Nao
+# depende de nenhuma lista pre-cadastrada de clientes - funciona em qualquer
+# tenant Trellix do mundo.
+#
+# Uso:
+#   ./trellixconndoctor.sh                        (auto-detecta tudo)
+#   ./trellixconndoctor.sh [hx_host] [hx_port] [epo_region] [soc_region]
+#   TENANT_CODE=hexabc123 ./trellixconndoctor.sh  (forca um tenant especifico)
+#
+#   epo_region : pod ePO SaaS - usw001 (EUA, padrao), sgp001, eu001, au001, ind001, ca001
+#   soc_region : regiao workspace EDR/SOC (onde o xagt envia telemetria via
+#                api.soc.<regiao>.trellix.com/cloudproxy/databus/produce) -
+#                vazio = US-West (padrao), ou: us-east-1, eu-central-1, ap-southeast-2,
+#                ca-central-1, ap-south-1
+#   Para descobrir a regiao real: clique com botao direito no icone do agente -> About.
+#
+# Validacao de comunicacao real (LIGADA POR PADRAO) - via variaveis de ambiente pra
+# nao interferir nos argumentos posicionais de deteccao de tenant.
+#   CAPTURE_SECONDS=300 ./trellixconndoctor.sh     (janela maior)
+#   SKIP_VALIDATE=true ./trellixconndoctor.sh      (pula a validacao, mais rapido)
+#
+# Projeto: TrellixConnDoctor
+# Autoria: equipe SOC da Bricon (https://github.com/resenhacyber)
+# Licenca: MIT - ver LICENSE
+
+# ---------- EXIGE ROOT / SUDO ----------
+# Sem root, a captura de pacotes (tcpdump) e principalmente a correlacao real
+# PID<->socket (ss -tnp, usada na validacao de comunicacao) ficam parciais pra
+# processos de outro usuario (ex: o agente Trellix, que tipicamente roda como
+# root). Pra garantir resultado completo e sem ambiguidade em todo teste,
+# exigimos root/sudo - sem isso o script para aqui com instrucao clara, em vez
+# de rodar parcial e confundir o operador.
+if [ "$(id -u)" != "0" ] && ! sudo -n true 2>/dev/null; then
+    echo "ERRO: este script precisa rodar como root (ou com sudo sem senha configurado) para garantir resultado completo (captura de pacotes + correlacao real de comunicacao)." >&2
+    echo "Rode de novo com: sudo ./trellixconndoctor.sh" >&2
+    exit 1
+fi
+
+# ---------- 0. DETECCAO AUTOMATICA DE TENANT ----------
+# O agente ja instalado PRECISA saber pra qual servidor se conectar - isso
+# fica gravado em arquivo local de config/log, mesmo numa maquina de teste
+# isolada (sem dominio). Em vez de depender de uma lista fixa de clientes
+# conhecidos, procuramos o PADRAO generico de codigo de tenant Trellix SaaS:
+# "hex" seguido de 6 caracteres alfanumericos (ex: hexabc123, hexabc123...) -
+# esse padrao e consistente em qualquer tenant Trellix SaaS do mundo.
+
+TENANT_CODE_PATTERN='hex[a-z0-9]\{6\}'
+
+detect_tenant_code() {
+    local root code
+    for root in /opt/fireeye /opt/Trellix /opt/trellix /opt/McAfee /opt/mcafee /etc/fireeye /etc/Trellix /etc/McAfee /var/log/fireeye /var/log/xagt; do
+        [ -d "$root" ] || continue
+        code=$(grep -rlioE "$TENANT_CODE_PATTERN" "$root" 2>/dev/null | head -1 | xargs -r grep -oiE "$TENANT_CODE_PATTERN" 2>/dev/null | head -1)
+        if [ -n "$code" ]; then echo "$code" | tr '[:upper:]' '[:lower:]'; return; fi
+    done
+}
+
+if [ $# -eq 0 ]; then
+    TENANT_CODE="${TENANT_CODE:-$(detect_tenant_code)}"
+    if [ -n "$TENANT_CODE" ]; then
+        HX_HOST="${TENANT_CODE}-hx-webui-1.hex01.apps.xdr.trellix.com"
+        HX_AGENT_HOST="${TENANT_CODE}-hx-agent-1.hex01.apps.xdr.trellix.com"
+        echo "Tenant detectado: $TENANT_CODE"
+    else
+        echo "Tenant NAO detectado automaticamente (nenhum agente Trellix/McAfee/FireEye reconhecido nesta maquina)."
+        echo "Passe TENANT_CODE=<codigo> ou hx_host manualmente para testar os endpoints por-tenant (HX/agentMSG)."
+        echo "Os endpoints GERAIS (IAM, Agent Handler, Repository, DXL Broker, etc) sao testados normalmente mesmo sem tenant."
+        HX_HOST=""
+        HX_AGENT_HOST=""
+    fi
+    HX_PORT=443
+    EPO_REGION="usw001"
+    SOC_REGION=""
+else
+    HX_HOST="${1:-}"
+    HX_PORT="${2:-443}"
+    EPO_REGION="${3:-usw001}"
+    SOC_REGION="${4:-}"
+    # derivado por substituicao do sufixo "-hx-webui-1" -> "-hx-agent-1" (mesmo padrao
+    # de nomenclatura por tenant usado por qualquer tenant Trellix SaaS)
+    if [ -n "$HX_HOST" ]; then
+        HX_AGENT_HOST="${HX_HOST/-hx-webui-1/-hx-agent-1}"
+    else
+        HX_AGENT_HOST=""
+    fi
+fi
+
+case "$EPO_REGION" in
+    usw*) D2C_REGION="us-west-2" ;;
+    eu*)  D2C_REGION="eu-central-1" ;;
+    sgp*) D2C_REGION="ap-southeast-1" ;;
+    *)    D2C_REGION="us-west-2" ;;
+esac
+SOC_SUFFIX=""
+[ -n "$SOC_REGION" ] && SOC_SUFFIX=".$SOC_REGION"
+
+CAPTURE_SECONDS="${CAPTURE_SECONDS:-60}"
+SKIP_VALIDATE="${SKIP_VALIDATE:-false}"
+
+OUTDIR="/var/log/trellix_diag"
+if ! mkdir -p "$OUTDIR" 2>/dev/null || [ ! -w "$OUTDIR" ]; then
+    OUTDIR="/tmp/trellix_diag"
+    mkdir -p "$OUTDIR" 2>/dev/null
+fi
+OUTFILE="$OUTDIR/trellix_diag_$(hostname)_$(date -u +%Y%m%d_%H%M%S).json"
+
+echo "=============================================="
+echo "=== trellixconndoctor.sh ==="
+echo "HOST: $(hostname)"
+echo "=============================================="
+
+# ---------- 1. COMPONENTES LOCAIS ----------
+
+check_component() {
+    local label="$1"; shift
+    local svc_candidates=("$@")
+    local found="false" status="not_found" name=""
+    for svc in "${svc_candidates[@]}"; do
+        if systemctl list-unit-files 2>/dev/null | grep -q "^${svc}\.service"; then
+            found="true"
+            status=$(systemctl is-active "$svc" 2>/dev/null)
+            name="$svc"
+            break
+        fi
+    done
+    echo "$found|$status|$name"
+}
+
+echo ""
+echo "-- COMPONENTES LOCAIS --"
+
+AGENT_RESULT=$(check_component "Agente/ePO" mcafee.ma macmnsvc cma masvc)
+AGENT_FOUND=$(echo "$AGENT_RESULT" | cut -d'|' -f1)
+AGENT_STATUS=$(echo "$AGENT_RESULT" | cut -d'|' -f2)
+AGENT_NAME=$(echo "$AGENT_RESULT" | cut -d'|' -f3)
+AGENT_PROC="false"
+for p in macmnsvc cma masvc; do
+    pgrep -x "$p" >/dev/null 2>&1 && { AGENT_PROC="true"; break; }
+done
+echo "  Agente/ePO: servico=$AGENT_FOUND ($AGENT_NAME) status=$AGENT_STATUS processo=$AGENT_PROC"
+
+HX_RESULT=$(check_component "EDR/HX" mvedr mfemvedr xagt fe_xagt trellix-agent)
+HX_FOUND=$(echo "$HX_RESULT" | cut -d'|' -f1)
+HX_STATUS=$(echo "$HX_RESULT" | cut -d'|' -f2)
+HX_NAME=$(echo "$HX_RESULT" | cut -d'|' -f3)
+HX_PROC="false"
+for p in xclient xclientppl mvedr mfemvedr xagt; do
+    pgrep -x "$p" >/dev/null 2>&1 && { HX_PROC="true"; break; }
+done
+echo "  EDR/HX (XClient): servico=$HX_FOUND ($HX_NAME) status=$HX_STATUS processo=$HX_PROC"
+
+DXL_RESULT=$(check_component "DXL" dxlclient McAfeeDXLClient TrellixDXLClient)
+DXL_FOUND=$(echo "$DXL_RESULT" | cut -d'|' -f1)
+DXL_STATUS=$(echo "$DXL_RESULT" | cut -d'|' -f2)
+DXL_NAME=$(echo "$DXL_RESULT" | cut -d'|' -f3)
+DXL_PROC="false"; pgrep -x dxlclient >/dev/null 2>&1 && DXL_PROC="true"
+# DXL pode ser um plugin carregado dentro de outro processo (igual no Windows,
+# dxlserviceplugin.dll dentro do mfemms), sem processo/servico proprio - arquivo
+# instalado em disco e evidencia valida de presenca.
+DXL_FILE=""
+for f in /opt/McAfee/dxlbroker /opt/McAfee/Data_Exchange_Layer /opt/Trellix/dxl /opt/Trellix/Data_Exchange_Layer /opt/mcafee/dxlbroker /opt/mcafee/Data_Exchange_Layer; do
+    if [ -d "$f" ]; then DXL_FILE="$f"; break; fi
+done
+[ -n "$DXL_FILE" ] && DXL_PROC="true"
+echo "  DXL Client: servico=$DXL_FOUND ($DXL_NAME) status=$DXL_STATUS processo=$DXL_PROC arquivo=$DXL_FILE"
+
+# disco cheio trava qualquer agente silenciosamente - checagem unica
+DISK_FREE_PCT=$(df -P / | awk 'NR==2 {gsub("%","",$5); print 100-$5}')
+echo ""
+echo "[SO] disco / livre: ${DISK_FREE_PCT}%"
+DISK_LOW="false"
+if [ "${DISK_FREE_PCT:-100}" -lt 10 ] 2>/dev/null; then DISK_LOW="true"; fi
+
+echo "[SO] sincronizacao de horario:"
+timedatectl status 2>/dev/null | grep -iE 'synchronized|ntp'
+
+echo "[SO] erros recentes (journalctl, 48h, qualquer componente Trellix/McAfee):"
+journalctl --since "48 hours ago" 2>/dev/null | grep -iE 'xagt|fireeye|trellix|mcafee|macmnsvc|dxlclient' | grep -iE 'error|fail|denied' | tail -10
+
+# ---------- 1b. CAPTURA DE PACOTES (so quando um endpoint falha - evidencia p/ Wireshark) ----------
+
+SUDO_OK="false"
+if sudo -n true 2>/dev/null; then SUDO_OK="true"; fi
+TCPDUMP_OK="false"
+command -v tcpdump >/dev/null 2>&1 && TCPDUMP_OK="true"
+
+# caminho alternativo ao sudo: se alguem ja rodou
+#   sudo setcap cap_net_raw,cap_net_admin+eip $(command -v tcpdump)
+# o binario captura pacote raw sem precisar de sudo/root nenhum a partir dai -
+# equivalente ao usuario comum poder usar o tcpdump como se fosse admin, so que
+# escopado so pra esse binario (sem dar privilegio elevado pra conta inteira).
+# Sem isso, caimos na mesma limitacao de SO que o pktmon tem no Windows.
+CAP_OK="false"
+if [ "$TCPDUMP_OK" = "true" ] && command -v getcap >/dev/null 2>&1; then
+    tcpdump_caps=$(getcap "$(command -v tcpdump)" 2>/dev/null)
+    if echo "$tcpdump_caps" | grep -q "cap_net_raw" && echo "$tcpdump_caps" | grep -q "cap_net_admin"; then
+        CAP_OK="true"
+    fi
+fi
+
+# prefixo de execucao: sudo sem senha tem prioridade (cobre tambem a leitura do
+# arquivo gerado); sem sudo mas com capability no binario, roda direto sem prefixo
+SUDO_PREFIX=""
+[ "$SUDO_OK" = "true" ] && SUDO_PREFIX="sudo -n"
+
+capture_failure() {
+    local host="$1" port="$2" label="$3" ips="$4"
+    if [ "$TCPDUMP_OK" != "true" ]; then
+        echo "nao_realizada|tcpdump nao disponivel nesta maquina"
+        return
+    fi
+    if [ "$SUDO_OK" != "true" ] && [ "$CAP_OK" != "true" ]; then
+        echo "nao_realizada|requer sudo sem senha, rodar como root, ou tcpdump com setcap cap_net_raw,cap_net_admin (sudo setcap cap_net_raw,cap_net_admin+eip \$(command -v tcpdump)) para captura de pacotes"
+        return
+    fi
+    local ts pcap filter host_clause
+    ts=$(date -u +%Y%m%d_%H%M%S)
+    pcap="$OUTDIR/tcpdump_${label}_${ts}.pcap"
+    if [ -n "$ips" ]; then
+        # DNS resolveu - filtra por TODOS os IPs retornados (hosts com DNS round-robin
+        # podem responder IP diferente a cada resolucao - filtrar so o 1o IP perde trafego real)
+        host_clause=$(echo "$ips" | tr ',' '\n' | awk '{printf "%shost %s", (NR>1?" or ":""), $0}')
+        filter="($host_clause) and port $port"
+    else
+        # DNS nao resolveu - nao da pra filtrar por host; captura consulta DNS (porta 53) p/ provar se a query saiu da maquina
+        filter="port 53"
+    fi
+    $SUDO_PREFIX timeout 8 tcpdump -U -i any -w "$pcap" "$filter" >/dev/null 2>&1 &
+    local tcpdump_pid=$!
+    sleep 1.5
+    # gera trafego real durante a janela de captura (reproduz a falha)
+    for i in 1 2 3; do
+        timeout 2 bash -c "echo > /dev/tcp/$host/$port" 2>/dev/null
+        getent hosts "$host" >/dev/null 2>&1
+        sleep 1
+    done
+    # garante que o processo `timeout 8 tcpdump` ja encerrou e descarregou o arquivo
+    # antes de inspecionar - nao confia so no `wait` (PID de sudo/timeout pode variar)
+    sleep 3
+    wait "$tcpdump_pid" 2>/dev/null
+
+    local pkt_count=0
+    if [ -f "$pcap" ]; then
+        pkt_count=$($SUDO_PREFIX tcpdump -r "$pcap" -nn 2>/dev/null | wc -l)
+    fi
+    if [ "$pkt_count" -gt 0 ] 2>/dev/null; then
+        echo "ok|$pcap ($pkt_count pacotes)"
+    else
+        echo "nao_realizada|nenhum pacote capturado (filtro: $filter) - trafego pode ter sido bloqueado antes mesmo de sair da maquina, ou timing da captura nao coincidiu"
+    fi
+}
+
+# ---------- 2. ENDPOINTS DE NUVEM TRELLIX (KB 000010077 + EDRF URL allow list) ----------
+
+echo ""
+echo "-- ENDPOINTS DE NUVEM --"
+
+# formato: chave|rotulo|host|porta[|sni]
+EP_DEFS=(
+    "iam|Trellix IAM (Common Services)|iam.cloud.trellix.com|443"
+    "iam_rs|IAM Registration Service|iam-rs.cloud.trellix.com|443"
+    "content|Content Endpoint (CCS)|content.endpoint.ccs-trellix.com|443"
+    "epo|ePO SaaS REST API|api.manage.trellix.com|443"
+    "d2c|Direct2Cloud|d2c-${D2C_REGION}.manage.trellix.com|443"
+    "ah|Agent Handler (TA->Agent Handler) - CRITICO|ah-${EPO_REGION}.manage.trellix.com|443"
+    "cdn|Repository/CDN (TA->Repository, policy/DAT)|cdn-${EPO_REGION}.manage.trellix.com|443"
+    "dxl|DXL Broker (HTTPS)|dxl-${EPO_REGION}.manage.trellix.com|443"
+    "dxl_mqtt|DXL Broker (MQTT)|dxl-${EPO_REGION}.manage.trellix.com|8883"
+    "cds|Cloud Directory Service (AD Connector)|cds-${EPO_REGION}.manage.trellix.com|443"
+    "xdr|XDR Trellix Console|xdr.trellix.com|443"
+    "edr_ui|EDR Workspace UI|ui.soc${SOC_SUFFIX}.trellix.com|443"
+    "edr_api|EDR Workspace API (databus/produce) - CRITICO - upload de trace/snapshot do xagt|api.soc${SOC_SUFFIX}.trellix.com|443"
+    "amcore_gti|AMCore/GTI (reputacao de arquivo sob demanda) - nao documentado oficialmente, confirmado via captura de pacotes|amcore-ens.rest.gti.trellix.com|443"
+)
+if [ -n "$HX_HOST" ]; then
+    EP_DEFS+=("hx|HX do tenant (EDR, console por tenant)|${HX_HOST}|${HX_PORT}")
+fi
+if [ -n "$HX_AGENT_HOST" ]; then
+    EP_DEFS+=("hx_agent_msg|HX Agent Message Bus (agentMSG) - CRITICO - nao documentado oficialmente, canal real confirmado via captura de pacotes|${HX_AGENT_HOST}|443|agentMSG.${HX_AGENT_HOST}")
+fi
+
+declare -A EP_STATUS EP_DNS EP_TCP EP_TLS EP_CAPPATH EP_IPS
+
+for def in "${EP_DEFS[@]}"; do
+    IFS='|' read -r key label host port sni <<< "$def"
+    # SNI pode divergir do host DNS real (ex: hx_agent_msg - "agentMSG." e so roteamento
+    # TLS, nao existe como subdominio DNS proprio - confirmado via nslookup)
+    sni="${sni:-$host}"
+
+    dns_ips=$(getent hosts "$host" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ',' | sed 's/,$//')
+    dns_resolved="false"; [ -n "$dns_ips" ] && dns_resolved="true"
+
+    tcp_connected="false"
+    if timeout 5 bash -c "echo > /dev/tcp/$host/$port" 2>/dev/null; then
+        tcp_connected="true"
+    fi
+
+    tls_ok="false"; tls_err=""
+    if [ "$tcp_connected" = "true" ] && command -v openssl >/dev/null 2>&1; then
+        tls_out=$(echo | timeout 8 openssl s_client -connect "${host}:${port}" -servername "$sni" 2>&1)
+        if echo "$tls_out" | grep -q "Verify return code: 0"; then
+            tls_ok="true"
+        else
+            tls_err=$(echo "$tls_out" | grep -iE 'error|verify return code' | tail -3 | tr '\n' ';')
+        fi
+    fi
+
+    # DXL Broker e o HX Agent Message Bus usam PKI propria/interna da Trellix/FireEye
+    # (DXL: certificado tipico CN=localhost; hx_agent_msg: certificado O=FIREEYE,
+    # CN=<id>-sfs.crt.uid, confirmado via openssl s_client com "Verify return code: 21
+    # unable to verify the first certificate") - falha de cadeia nesses endpoints
+    # especificamente NAO e bloqueio de rede, e esperado por design
+    is_pinned_pki="false"
+    { [ "$key" = "dxl" ] || [ "$key" = "dxl_mqtt" ] || [ "$key" = "hx_agent_msg" ]; } && is_pinned_pki="true"
+
+    if [ "$dns_resolved" = "false" ]; then
+        status="REDE - DNS nao resolve"
+    elif [ "$tcp_connected" = "false" ]; then
+        status="REDE - porta $port inacessivel"
+    elif [ "$tls_ok" = "false" ] && [ "$is_pinned_pki" = "true" ]; then
+        status="OK (TLS nao validado por CA publica - esperado para este endpoint, que usa PKI propria da Trellix/FireEye; TCP conecta normalmente)"
+    elif [ "$tls_ok" = "false" ]; then
+        status="REDE - TLS falha: $tls_err"
+    else
+        status="OK"
+    fi
+    EP_STATUS[$key]="$status"
+    EP_DNS[$key]="$dns_resolved"
+    EP_TCP[$key]="$tcp_connected"
+    EP_TLS[$key]="$tls_ok"
+    EP_IPS[$key]="$dns_ips"
+
+    echo "  $label ($host): DNS=$dns_resolved TCP=$tcp_connected TLS=$tls_ok  =>  $status"
+
+    cap_path=""
+    if [[ "$status" != OK* ]]; then
+        cap_result=$(capture_failure "$host" "$port" "$key" "$dns_ips")
+        cap_status=$(echo "$cap_result" | cut -d'|' -f1)
+        cap_path=$(echo "$cap_result" | cut -d'|' -f2-)
+        if [ "$cap_status" = "ok" ]; then
+            echo "    >> captura de pacotes salva: $cap_path (abrir no Wireshark)"
+        else
+            echo "    >> captura de pacotes nao realizada: $cap_path"
+        fi
+    fi
+    EP_CAPPATH[$key]="$cap_path"
+done
+
+echo ""
+echo "-- GTI (resolucao DNS, sem conexao persistente) --"
+for gh in tie.gti.trellix.com tieserver.rest.gti.trellix.com; do
+    gti_ips=$(getent hosts "$gh" 2>/dev/null | awk '{print $1}' | tr '\n' ',' | sed 's/,$//')
+    gti_resolved="false"; [ -n "$gti_ips" ] && gti_resolved="true"
+    echo "  $gh : resolve=$gti_resolved"
+done
+
+echo ""
+echo "[REDE] proxy env: http_proxy=$http_proxy https_proxy=$https_proxy"
+if [ -f /etc/environment ]; then
+    grep -i proxy /etc/environment 2>/dev/null
+fi
+
+echo "[REDE] regras de firewall local relevantes:"
+if [ "$SUDO_OK" = "true" ]; then
+    if command -v iptables >/dev/null 2>&1; then
+        sudo -n iptables -L OUTPUT -n 2>/dev/null | grep -iE 'drop|reject' | head -5
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1; then
+        sudo -n firewall-cmd --list-all 2>/dev/null | grep -iE 'drop|reject'
+    fi
+else
+    echo "  (nao verificado - requer sudo, usuario atual nao tem privilegio elevado)"
+fi
+
+# ---------- 3. VEREDITO POR COMPONENTE ----------
+
+verdict_for() {
+    # alguns componentes (ex: Agente/ePO, XClient) rodam como processo lancado por
+    # outro servico, sem unit systemd propria - processo rodando ja basta pra
+    # considerar o componente presente e funcional, mesmo sem $found=true.
+    # $5+ = uma ou mais chaves de endpoint relacionadas - falha em qualquer uma ja reprova
+    local found="$1" proc="$2" status="$3" name="$4"; shift 4
+    if [ "$found" = "false" ] && [ "$proc" = "false" ]; then
+        echo "SISTEMA_OPERACIONAL - nem servico, processo ou arquivo instalado encontrados nesta maquina"
+        return
+    fi
+    if [ "$found" = "true" ] && [ "$status" != "active" ]; then
+        echo "SISTEMA_OPERACIONAL - servico $name nao esta ativo (status: $status)"
+        return
+    fi
+    if [ "$DISK_LOW" = "true" ]; then
+        echo "SISTEMA_OPERACIONAL - disco cheio (${DISK_FREE_PCT}% livre)"
+        return
+    fi
+    for epkey in "$@"; do
+        [ -z "${EP_STATUS[$epkey]:-}" ] && continue
+        if [[ "${EP_STATUS[$epkey]}" != OK* ]]; then
+            echo "${EP_STATUS[$epkey]}"
+            return
+        fi
+    done
+    echo "OK"
+}
+
+AGENT_VERDICT=$(verdict_for "$AGENT_FOUND" "$AGENT_PROC" "$AGENT_STATUS" "$AGENT_NAME" ah)
+HX_VERDICT=$(verdict_for "$HX_FOUND" "$HX_PROC" "$HX_STATUS" "$HX_NAME" hx edr_api)
+DXL_VERDICT=$(verdict_for "$DXL_FOUND" "$DXL_PROC" "$DXL_STATUS" "$DXL_NAME" dxl)
+
+echo ""
+echo "=============================================="
+echo "VEREDITO POR COMPONENTE:"
+echo "  Agente/ePO: $AGENT_VERDICT"
+echo "  EDR/HX:     $HX_VERDICT"
+echo "  DXL:        $DXL_VERDICT"
+echo "=============================================="
+
+if [ "$AGENT_VERDICT" = "OK" ] && [ "$HX_VERDICT" = "OK" ] && [ "$DXL_VERDICT" = "OK" ]; then
+    VERDICT="TODOS OS COMPONENTES OK"
+else
+    VERDICT="UM OU MAIS COMPONENTES COM FALHA - ver detalhe acima"
+fi
+echo "VEREDITO GERAL: $VERDICT"
+echo "=============================================="
+
+# ---------- 4. VALIDACAO DE COMUNICACAO REAL POR MODULO (LIGADA POR PADRAO) ----------
+# Mesma logica do script Windows: acha o processo real de cada componente presente,
+# monitora conexoes de rede (qualquer estado, nao so ESTABLISHED - conexao curta de
+# check-in periodico pode nunca ficar "established" exatamente no instante da
+# amostra) repetidamente ao longo de CAPTURE_SECONDS, e so declara FALHA confirmada
+# se a janela observada for maior que o intervalo de check-in TIPICO daquele modulo
+# - senao marca INCONCLUSIVO em vez de alarme falso. Nao precisa de root/sudo para
+# AMOSTRAR, mas sem root/sudo a correlacao PID<->socket de processos de outro
+# usuario fica limitada (ver aviso abaixo).
+
+COMM_VALIDATION_JSON=""
+if [ "$SKIP_VALIDATE" != "true" ]; then
+    echo ""
+    echo "-- VALIDACAO DE COMUNICACAO REAL POR MODULO --"
+
+    declare -A COMP_PIDS COMP_KNOWN_IPS COMP_EXPECTED_INTERVAL
+    COMP_EXPECTED_INTERVAL[agent_epo]=3600
+    COMP_EXPECTED_INTERVAL[edr_hx]=300
+    COMP_EXPECTED_INTERVAL[dxl]=60
+
+    get_pids() {
+        local pids="" p found
+        for p in "$@"; do
+            found=$(pgrep -x "$p" 2>/dev/null | tr '\n' ' ')
+            [ -n "$found" ] && pids="${pids}${found}"
+        done
+        # remove espacos extras sem usar xargs (xargs sem -r roda mesmo com entrada
+        # vazia e devolve um espaco fantasma em vez de string realmente vazia)
+        echo "${pids}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g'
+    }
+
+    AGENT_PIDS=$(get_pids macmnsvc cma masvc)
+    HX_PIDS=$(get_pids xclient xclientppl mvedr mfemvedr xagt)
+    DXL_PIDS=$(get_pids mfemms mcafee.ma)  # DXL roda como plugin dentro do processo do agente
+
+    COMP_PIDS[agent_epo]="$AGENT_PIDS"
+    COMP_PIDS[edr_hx]="$HX_PIDS"
+    COMP_PIDS[dxl]="$DXL_PIDS"
+
+    COMP_KNOWN_IPS[agent_epo]="${EP_IPS[ah]},${EP_IPS[epo]},${EP_IPS[cdn]},${EP_IPS[cds]}"
+    COMP_KNOWN_IPS[edr_hx]="${EP_IPS[hx_agent_msg]},${EP_IPS[hx]},${EP_IPS[edr_api]},${EP_IPS[edr_ui]}"
+    COMP_KNOWN_IPS[dxl]="${EP_IPS[dxl]},${EP_IPS[dxl_mqtt]}"
+
+    # ---- FORCA COMUNICACAO EM TEMPO REAL (Agente/ePO) ----
+    # McAfee/Trellix Agent tem CLI nativa pra forcar ASC na hora (cmdagent), em vez
+    # de esperar o ciclo natural (pode ser ate 60min por padrao de fabrica).
+    AGENT_FORCED="false"
+    if [ "$AGENT_FOUND" = "true" ] || [ -n "$AGENT_PIDS" ]; then
+        CMDAGENT_PATH=""
+        for p in /opt/McAfee/agent/bin/cmdagent /opt/McAfee/agent/cmdagent /opt/Trellix/agent/bin/cmdagent /opt/McAfee/cma/bin/cmdagent /opt/mcafee/agent/bin/cmdagent; do
+            if [ -x "$p" ]; then CMDAGENT_PATH="$p"; break; fi
+        done
+        if [ -n "$CMDAGENT_PATH" ]; then
+            echo "  Forcando comunicacao imediata do Agente/ePO via $CMDAGENT_PATH -c (nao precisa esperar o ciclo de ASC)..."
+            if sudo -n "$CMDAGENT_PATH" -c >/dev/null 2>&1 || "$CMDAGENT_PATH" -c >/dev/null 2>&1; then
+                AGENT_FORCED="true"
+                echo "    cmdagent -c executado"
+                sleep 3
+            else
+                echo "    cmdagent encontrado mas falhou ao executar (pode precisar de root)"
+            fi
+        else
+            echo "  cmdagent nao encontrado nesta maquina - Agente/ePO vai depender do ciclo natural de ASC (~60min)"
+        fi
+    fi
+
+    # ---- amostragem de conexao real ao longo do tempo ----
+    # "ss -tnp" SEM root/sudo so mostra a anotacao "users:(("proc",pid=X,...))"
+    # pra sockets do PROPRIO usuario que roda o script - sockets de processos de
+    # OUTRO usuario (ex: o agente Trellix, que tipicamente roda como root) ficam
+    # sem essa anotacao, entao o grep "pid=$pid," nunca casa e da "0 hits" mesmo
+    # com trafego real rolando. Isso e limitacao de privilegio, NAO prova de
+    # falha de rede - sinalizamos isso explicitamente em vez de reportar FALHA.
+    PID_CORRELATION_ELEVATED="false"
+    { [ "$(id -u)" = "0" ] || [ "$SUDO_OK" = "true" ]; } && PID_CORRELATION_ELEVATED="true"
+    if [ "$PID_CORRELATION_ELEVATED" != "true" ]; then
+        echo "  AVISO: sem root/sudo - correlacao socket<->PID de processos de outro usuario"
+        echo "  (ex: agente rodando como root) pode nao ser visivel. Resultados de comunicacao"
+        echo "  em tempo real abaixo podem ficar INCONCLUSIVOS em vez de confirmados."
+    fi
+
+    SAMPLE_INTERVAL=3
+    NUM_SAMPLES=$(( CAPTURE_SECONDS / SAMPLE_INTERVAL ))
+    [ "$NUM_SAMPLES" -lt 1 ] && NUM_SAMPLES=1
+    echo "  Monitorando conexoes reais por ${CAPTURE_SECONDS}s (amostra a cada ${SAMPLE_INTERVAL}s, $NUM_SAMPLES amostras)..."
+
+    declare -A HIT_COUNT SAMPLE_COUNT DISTINCT_ENDPOINTS
+    for comp in agent_epo edr_hx dxl; do
+        HIT_COUNT[$comp]=0
+        SAMPLE_COUNT[$comp]=0
+        DISTINCT_ENDPOINTS[$comp]=""
+    done
+
+    for (( i=0; i<NUM_SAMPLES; i++ )); do
+        SS_OUT=$($SUDO_PREFIX ss -tnp 2>/dev/null)
+        for comp in agent_epo edr_hx dxl; do
+            pids="${COMP_PIDS[$comp]}"
+            [ -z "$pids" ] && continue
+            SAMPLE_COUNT[$comp]=$(( SAMPLE_COUNT[$comp] + 1 ))
+            known_ips="${COMP_KNOWN_IPS[$comp]}"
+            matched="false"
+            for pid in $pids; do
+                while IFS= read -r line; do
+                    [ -z "$line" ] && continue
+                    remote=$(echo "$line" | awk '{print $5}')
+                    [ -z "$remote" ] && continue
+                    # so conta porta 443/8883 (trafego Trellix); compara IP por substring
+                    # pra evitar parsing fragil de IPv6 com colchetes
+                    case "$remote" in
+                        *:443|*:8883) : ;;
+                        *) continue ;;
+                    esac
+                    IFS=',' read -ra ip_list <<< "$known_ips"
+                    for ip in "${ip_list[@]}"; do
+                        [ -z "$ip" ] && continue
+                        if echo "$remote" | grep -qF "$ip"; then
+                            matched="true"
+                            case "${DISTINCT_ENDPOINTS[$comp]}" in
+                                *"$remote"*) : ;;
+                                *) DISTINCT_ENDPOINTS[$comp]="${DISTINCT_ENDPOINTS[$comp]}${remote}; " ;;
+                            esac
+                        fi
+                    done
+                done <<< "$(echo "$SS_OUT" | grep "pid=$pid,")"
+            done
+            [ "$matched" = "true" ] && HIT_COUNT[$comp]=$(( HIT_COUNT[$comp] + 1 ))
+        done
+        [ $i -lt $(( NUM_SAMPLES - 1 )) ] && sleep "$SAMPLE_INTERVAL"
+    done
+
+    echo ""
+    echo "=============================================="
+    echo "   RELATORIO DE VALIDACAO DE COMUNICACAO REAL"
+    echo "=============================================="
+    echo "Host: $(hostname)  |  Janela monitorada: ${CAPTURE_SECONDS} segundos  |  $(date '+%d/%m/%Y %H:%M:%S')"
+    echo ""
+
+    ANY_FAILURE="false"
+    ANY_INCONCLUSIVE="false"
+    ANY_PRESENT="false"
+    declare -A COMM_LABEL
+    COMM_LABEL[agent_epo]="Agente / ePO"
+    COMM_LABEL[edr_hx]="EDR / HX (XClient)"
+    COMM_LABEL[dxl]="DXL Client"
+    first_cv="true"
+    for comp in agent_epo edr_hx dxl; do
+        label="${COMM_LABEL[$comp]}"
+        pids="${COMP_PIDS[$comp]}"
+        expected="${COMP_EXPECTED_INTERVAL[$comp]}"
+        hits="${HIT_COUNT[$comp]:-0}"
+        samples="${SAMPLE_COUNT[$comp]:-0}"
+        validated="false"; [ "$hits" -gt 0 ] 2>/dev/null && validated="true"
+        window_sufficient="false"
+        [ "$CAPTURE_SECONDS" -ge "$expected" ] 2>/dev/null && window_sufficient="true"
+        [ "$comp" = "agent_epo" ] && [ "$AGENT_FORCED" = "true" ] && window_sufficient="true"
+
+        [ "$first_cv" = "false" ] && COMM_VALIDATION_JSON="${COMM_VALIDATION_JSON},"
+        first_cv="false"
+
+        if [ -z "$pids" ]; then
+            printf "  [%-24s] N/A          - processo nao encontrado para validar conexoes\n" "$label"
+            COMM_VALIDATION_JSON="${COMM_VALIDATION_JSON}
+    \"$comp\": {\"validated\": false, \"reason\": \"processo nao encontrado\"}"
+            continue
+        fi
+        ANY_PRESENT="true"
+
+        if [ "$validated" = "true" ]; then
+            printf "  [%-24s] OK           - comunicando (%s/%s amostras) -> %s\n" "$label" "$hits" "$samples" "${DISTINCT_ENDPOINTS[$comp]}"
+        elif [ "$PID_CORRELATION_ELEVATED" != "true" ]; then
+            # sem root/sudo nao da pra confiar no "0 hits" (ver aviso acima) - nunca
+            # reporta FALHA CONFIRMADA so com base nisso, mesmo se a janela for suficiente
+            ANY_INCONCLUSIVE="true"
+            printf "  [%-24s] INCONCLUSIVO - 0 em %ss, mas sem root/sudo pra confirmar (socket pode ser de outro usuario). Rode com sudo pra validar de verdade\n" "$label" "$CAPTURE_SECONDS"
+        elif [ "$window_sufficient" = "true" ]; then
+            ANY_FAILURE="true"
+            forced_note=""
+            [ "$comp" = "agent_epo" ] && [ "$AGENT_FORCED" = "true" ] && forced_note=" [check-in FORCADO via cmdagent - nao dependeu do ciclo natural]"
+            printf "  [%-24s] FALHA        - 0 de %s amostras em %ss - CONFIRMADO%s\n" "$label" "$samples" "$CAPTURE_SECONDS" "$forced_note"
+        else
+            ANY_INCONCLUSIVE="true"
+            printf "  [%-24s] INCONCLUSIVO - 0 em %ss, mas intervalo esperado e ~%ss. Rode com CAPTURE_SECONDS=%s\n" "$label" "$CAPTURE_SECONDS" "$expected" "$expected"
+        fi
+
+        COMM_VALIDATION_JSON="${COMM_VALIDATION_JSON}
+    \"$comp\": {\"pids\": \"$pids\", \"hit_count\": $hits, \"sample_count\": $samples, \"expected_interval_sec\": $expected, \"window_sufficient\": $window_sufficient, \"pid_correlation_elevated\": $PID_CORRELATION_ELEVATED, \"validated\": $validated}"
+    done
+
+    echo ""
+    echo "----------------------------------------------"
+    if [ "$ANY_FAILURE" = "true" ]; then
+        echo "VEREDITO: FALHA DE REDE CONFIRMADA em um ou mais modulos acima."
+        echo ""
+        echo "Evidencia: o processo do modulo esta rodando normalmente (sistema operacional OK),"
+        echo "mas NENHUMA conexao de rede foi observada para o destino Trellix esperado durante"
+        echo "uma janela MAIOR que o intervalo de check-in tipico desse modulo. Isso e consistente"
+        echo "com bloqueio de rede (firewall/proxy/SSL-inspection) especifico desse(s) modulo(s)."
+    fi
+    if [ "$ANY_INCONCLUSIVE" = "true" ]; then
+        echo ""
+        echo "ATENCAO: um ou mais modulos ficaram INCONCLUSIVOS - janela curta demais pro"
+        echo "intervalo de check-in esperado, OU sem privilegio pra ver a conexao real (ver"
+        echo "aviso de root/sudo acima). Rode de novo com CAPTURE_SECONDS maior e/ou com sudo"
+        echo "antes de tirar conclusao sobre esse(s) modulo(s)."
+    fi
+    if [ "$ANY_FAILURE" = "false" ] && [ "$ANY_INCONCLUSIVE" = "false" ]; then
+        if [ "$ANY_PRESENT" = "false" ]; then
+            echo "VEREDITO: nenhum modulo presente para validar nesta maquina."
+        else
+            echo "VEREDITO: TODOS OS MODULOS PRESENTES ESTAO COMUNICANDO NORMALMENTE."
+            echo "Confirmado por amostragem repetida de conexao real ao longo de ${CAPTURE_SECONDS}s,"
+            echo "nao apenas um teste de porta isolado."
+        fi
+    fi
+    echo "=============================================="
+fi
+
+# JSON de saida (coleta central depois) - endpoints montados dinamicamente a partir do EP_DEFS
+ENDPOINTS_JSON=""
+first_ep="true"
+for def in "${EP_DEFS[@]}"; do
+    # 5 campos (ultimo "sni" nao usado aqui) - usar menos variaveis que campos no "read"
+    # jogaria o delimitador "|" + o valor do sni dentro de $port pra entradas de 5 campos
+    IFS='|' read -r key label host port sni <<< "$def"
+    [ "$first_ep" = "false" ] && ENDPOINTS_JSON="${ENDPOINTS_JSON},"
+    first_ep="false"
+    ENDPOINTS_JSON="${ENDPOINTS_JSON}
+    \"$key\": {\"label\": \"$label\", \"host\": \"$host\", \"port\": $port, \"dns_resolved\": ${EP_DNS[$key]}, \"tcp_connected\": ${EP_TCP[$key]}, \"tls_handshake_ok\": ${EP_TLS[$key]}, \"status\": \"${EP_STATUS[$key]}\", \"packet_capture\": \"${EP_CAPPATH[$key]}\"}"
+done
+
+cat > "$OUTFILE" <<EOF
+{
+  "hostname": "$(hostname)",
+  "timestamp_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "tenant_code": "${TENANT_CODE:-}",
+  "hx_host": "$HX_HOST",
+  "epo_region": "$EPO_REGION",
+  "soc_region": "$SOC_REGION",
+  "components": {
+    "agent_epo": {"service_found": $AGENT_FOUND, "service_name": "$AGENT_NAME", "service_status": "$AGENT_STATUS", "process_running": $AGENT_PROC, "verdict": "$AGENT_VERDICT"},
+    "edr_hx":    {"service_found": $HX_FOUND, "service_name": "$HX_NAME", "service_status": "$HX_STATUS", "process_running": $HX_PROC, "verdict": "$HX_VERDICT"},
+    "dxl":       {"service_found": $DXL_FOUND, "service_name": "$DXL_NAME", "service_status": "$DXL_STATUS", "process_running": $DXL_PROC, "verdict": "$DXL_VERDICT"}
+  },
+  "endpoints": {${ENDPOINTS_JSON}
+  },
+  "comm_validation": {${COMM_VALIDATION_JSON}
+  },
+  "disk_free_pct": ${DISK_FREE_PCT:-null},
+  "disk_low": $DISK_LOW,
+  "verdict": "$VERDICT"
+}
+EOF
+echo "Resultado salvo em: $OUTFILE"

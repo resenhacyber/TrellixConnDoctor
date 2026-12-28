@@ -1,0 +1,804 @@
+<#
+.SYNOPSIS
+Diagnostico de comunicacao do agente Trellix/McAfee ePO SaaS (Agente, EDR/HX, DXL)
+- roda local na maquina afetada, sem instalar nada, sem precisar de admin para o
+nucleo da checagem.
+
+.DESCRIPTION
+Cobre os 3 componentes locais tipicos de um endpoint Trellix (Agente/ePO, EDR/HX,
+DXL Client) e os endpoints de nuvem documentados oficialmente pela Trellix:
+- KB 000010077 "Ports and URLs needed for Trellix ePolicy Orchestrator - SaaS
+  communication through firewalls"
+- EDRF "Network ports and URL allow list" (Endpoint Detection and Response with
+  Forensics)
+
+Separa falha de SISTEMA OPERACIONAL (servico parado, disco cheio, bloqueio local)
+de falha de REDE (DNS, TCP, TLS, proxy) - por componente e por endpoint. Depois
+vai um passo alem: valida COMUNICACAO REAL, correlacionando o processo de cada
+componente com suas conexoes de rede ATIVAS ao longo de uma janela de tempo, em
+vez de so testar se a porta abre. Isso cobre o cenario mais comum e mais dificil
+de provar: o agente esta instalado, o servico esta rodando, a porta/TLS respondem
+- mas o canal especifico de telemetria nunca efetivamente comunica (bloqueio de
+rede seletivo, proxy/SSL-inspection interceptando so aquele destino, etc).
+
+Inclui dois endpoints que NAO estao em nenhuma documentacao oficial da Trellix,
+descobertos de forma empirica analisando captura de pacote real de um agente
+saudavel (tshark, filtrando por SNI de TLS): o canal real de mensageria do agente
+HX (host "<tenant>-hx-agent-1.hex01.apps.xdr.trellix.com", SNI "agentMSG.<...>" e
+"sfServer.<...>") e o endpoint de reputacao de arquivo sob demanda AMCore/GTI
+("amcore-ens.rest.gti.trellix.com"). O primeiro usa certificado de PKI propria da
+Trellix/FireEye (nao fecha cadeia com CA publica por design - tratado como OK, nao
+como falha de rede); o segundo usa certificado publico normal.
+
+Deteccao automatica de tenant: le arquivos de config/log do proprio agente ja
+instalado (funciona mesmo em maquina de teste fora do dominio, contanto que o
+sensor esteja instalado) procurando o padrao de codigo de tenant Trellix SaaS
+("hex" + 6 caracteres alfanumericos - ex: hexabc123). Nao depende de nenhuma
+lista pre-cadastrada de clientes - funciona em qualquer tenant Trellix do mundo.
+Se nao achar nada, passe -TenantCode ou -HXHost manualmente.
+
+Validacao de comunicacao REAL por modulo (ligada por padrao, nao precisa de
+parametro nenhum): acha o processo de cada componente presente, monitora as
+conexoes de rede ativas dele por -CaptureSeconds (padrao 60s, amostragem
+repetida pra pegar o check-in periodico de verdade - nao precisa de admin) e
+gera um relatorio final claro OK/FALHA/INCONCLUSIVO por modulo, calibrado pelo
+intervalo de check-in tipico de cada um (Agente/ePO ~60min por padrao de fabrica,
+EDR mais frequente, DXL quase continuo) para nao gerar falso alarme por janela
+curta. Com Administrador, soma captura de pacotes (pcap) como bonus.
+
+.PARAMETER TenantCode
+Codigo do tenant Trellix SaaS (ex: hexabc123). Se nao passado, o script tenta
+detectar automaticamente a partir dos arquivos do agente ja instalado.
+
+.PARAMETER HXHost
+Forca o host do console HX do tenant manualmente (sobrepõe deteccao automatica
+e -TenantCode).
+
+.EXAMPLE
+.\TrellixConnDoctor.ps1
+Comando principal - auto-detecta o tenant, valida tudo, ~60s.
+
+.EXAMPLE
+.\TrellixConnDoctor.ps1 -TenantCode hexabc123
+Forca um tenant especifico quando a deteccao automatica nao achar nada.
+
+.EXAMPLE
+.\TrellixConnDoctor.ps1 -Region eu001 -SocRegion eu-central-1
+Forca regiao Frankfurt (regioes: usw001 EUA-padrao, sgp001 Singapura, eu001
+Frankfurt, au001 Sydney, ind001 India, ca001 Canada; SocRegion: "" US-West
+padrao, ou us-east-1, eu-central-1, ap-southeast-2, ca-central-1, ap-south-1 -
+descubra a sua clicando com botao direito no icone do agente -> About).
+
+.EXAMPLE
+.\TrellixConnDoctor.ps1 -CaptureSeconds 300
+Monitora comunicacao real por mais tempo (util para o modulo Agente/ePO, que
+por padrao de fabrica so faz check-in a cada ~60min).
+
+.EXAMPLE
+.\TrellixConnDoctor.ps1 -SkipValidateComm
+Pula a validacao de comunicacao real, roda so o basico (SO + endpoints), mais
+rapido.
+
+.NOTES
+Projeto: TrellixConnDoctor
+Autoria: equipe SOC da Bricon (https://github.com/resenhacyber)
+Licenca: MIT - ver LICENSE
+Saida: console + JSON em $OutDir (padrao C:\ProgramData\trellix_diag\).
+#>
+
+param(
+    [string]$TenantCode,
+    [string]$HXHost,
+    [int]$HXPort = 443,
+    [string]$Region = "usw001",
+    [string]$SocRegion = "",
+    [string]$OutDir = "C:\ProgramData\trellix_diag",
+    [bool]$ValidateComm = $true,   # ligado por padrao - roda sozinho sem precisar de parametro
+    [int]$CaptureSeconds = 60,
+    [switch]$SkipValidateComm      # use isso se quiser rodar SEM a validacao (mais rapido)
+)
+if ($SkipValidateComm) { $ValidateComm = $false }
+
+# ---------- EXIGE ADMINISTRADOR ----------
+# Sem Administrador, a validacao de comunicacao real fica parcial (Get-NetTCPConnection
+# funciona sem admin, mas a captura de pacotes via pktmon nao). Pra garantir resultado
+# completo e sem ambiguidade em todo teste, exigimos Administrador - sem isso o script
+# para aqui com instrucao clara, em vez de rodar parcial e confundir o operador.
+$script:IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $script:IsAdmin) {
+    Write-Host "ERRO: este script precisa rodar como Administrador para garantir resultado completo (captura de pacotes via pktmon)." -ForegroundColor Red
+    Write-Host "Abra o PowerShell como Administrador e rode de novo." -ForegroundColor Red
+    exit 1
+}
+
+# ---------- 0. DETECCAO AUTOMATICA DE TENANT ----------
+# O agente ja instalado PRECISA saber pra qual servidor se conectar - isso fica
+# gravado em arquivo local de config/log, mesmo numa maquina de teste isolada
+# (sem dominio). Em vez de depender de uma lista fixa de clientes conhecidos,
+# procuramos o PADRAO generico de codigo de tenant Trellix SaaS: "hex" seguido
+# de 6 caracteres alfanumericos (ex: hexabc123, hexxyz789, hexabc123...) - esse
+# padrao e consistente em qualquer tenant Trellix SaaS do mundo, nao so nos
+# ambientes que a gente ja viu.
+
+$detectMethod = $null
+$TENANT_CODE_PATTERN = 'hex[a-z0-9]{6}'
+
+if (-not $TenantCode) {
+    $agentSearchRoots = @(
+        "C:\Program Files\FireEye", "C:\Program Files (x86)\FireEye",
+        "C:\Program Files\Trellix", "C:\Program Files (x86)\Trellix",
+        "C:\Program Files\McAfee", "C:\Program Files (x86)\McAfee",
+        "C:\ProgramData\FireEye", "C:\ProgramData\Trellix", "C:\ProgramData\McAfee"
+    ) | Where-Object { Test-Path $_ }
+
+    foreach ($root in $agentSearchRoots) {
+        $files = Get-ChildItem -Path $root -Recurse -File -ErrorAction SilentlyContinue -Include *.conf,*.cfg,*.xml,*.yaml,*.yml,*.ini,*.json,*.log,*.txt |
+            Select-Object -First 500
+        foreach ($f in $files) {
+            $content = Get-Content -Path $f.FullName -Raw -ErrorAction SilentlyContinue
+            if (-not $content) { continue }
+            $m = [regex]::Match($content, $TENANT_CODE_PATTERN, 'IgnoreCase')
+            if ($m.Success) {
+                $TenantCode = $m.Value.ToLower()
+                $detectMethod = "config local ($($f.FullName))"
+                break
+            }
+        }
+        if ($TenantCode) { break }
+    }
+}
+
+if ($TenantCode) {
+    if (-not $detectMethod) { $detectMethod = "parametro -TenantCode" }
+    Write-Host "Tenant detectado: $TenantCode (via $detectMethod)"
+    if (-not $HXHost) { $HXHost = "$TenantCode-hx-webui-1.hex01.apps.xdr.trellix.com" }
+    $HXAgentHost = "$TenantCode-hx-agent-1.hex01.apps.xdr.trellix.com"
+} else {
+    Write-Host "Tenant NAO detectado automaticamente (nenhum agente Trellix/McAfee/FireEye reconhecido nesta maquina)."
+    Write-Host "Passe -TenantCode <codigo> ou -HXHost <host> manualmente para testar os endpoints por-tenant (HX/agentMSG)."
+    Write-Host "Os endpoints GERAIS (IAM, Agent Handler, Repository, DXL Broker, etc) sao testados normalmente mesmo sem tenant."
+    $HXAgentHost = $null
+}
+
+# Direct2Cloud usa nomenclatura AWS separada da dos demais componentes (so 3 regioes)
+$D2CRegionMap = @{ usw = "us-west-2"; eu = "eu-central-1"; sgp = "ap-southeast-1" }
+$regionPrefix = ($Region -replace '\d+$', '')
+$d2cRegion = if ($D2CRegionMap.ContainsKey($regionPrefix)) { $D2CRegionMap[$regionPrefix] } else { "us-west-2" }
+
+# EDR/SOC workspace - dominio muda conforme a regiao (vazio = US-West, sem sufixo)
+$socSuffix = if ($SocRegion) { ".$SocRegion" } else { "" }
+
+Write-Host "=== TrellixConnDoctor.ps1 ===" -ForegroundColor Cyan
+
+$ErrorActionPreference = "SilentlyContinue"
+
+try {
+    New-Item -ItemType Directory -Path $OutDir -Force -ErrorAction Stop | Out-Null
+} catch {
+    $OutDir = Join-Path $env:TEMP "trellix_diag"
+    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+}
+
+$result = [ordered]@{
+    hostname      = $env:COMPUTERNAME
+    timestamp_utc = (Get-Date).ToUniversalTime().ToString("o")
+    tenant_code   = $TenantCode
+    hx_host       = $HXHost
+    components    = [ordered]@{}
+    endpoints     = [ordered]@{}
+    verdict       = ""
+}
+
+# ---------- 1. COMPONENTES LOCAIS (servico/processo por produto Trellix) ----------
+
+$COMPONENTES = @(
+    @{ key = "agent_epo"; label = "Agente / ePO";  svc = @("McAfeeFramework","masvc","macmnsvc","mfemms"); proc = @("macmnsvc","masvc"); files = @() }
+    @{ key = "edr_hx";    label = "EDR / HX (XClient)"; svc = @("mfemvedr","xagt","FireEye Endpoint Agent","Trellix Endpoint Agent","TrellixAgent","FEXAgt"); proc = @("xclient","xclientppl","mfemvedr","xagt","xagt_proxy"); files = @() }
+    # DXL nao roda como processo/servico proprio - e um plugin DLL carregado dentro do mfemms
+    # (Trellix Service Controller). Deteccao e por arquivo instalado em disco.
+    @{ key = "dxl";       label = "DXL Client";       svc = @("dxlclient","McAfeeDXLClient","TrellixDXLClient"); proc = @("dxlclient"); files = @(
+        "C:\Program Files\McAfee\Data_Exchange_Layer",
+        "C:\Program Files (x86)\McAfee\Data_Exchange_Layer",
+        "C:\Program Files\Trellix\Data Exchange Layer",
+        "C:\Program Files (x86)\Trellix\Data Exchange Layer"
+    ) }
+)
+
+foreach ($c in $COMPONENTES) {
+    $svc = $null
+    foreach ($n in $c.svc) {
+        $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+        if ($s) { $svc = $s; break }
+    }
+    $procRunning = $false
+    $procNameFound = $null
+    foreach ($p in $c.proc) {
+        if (Get-Process -Name $p -ErrorAction SilentlyContinue) { $procRunning = $true; $procNameFound = $p; break }
+    }
+    $fileFound = $null
+    foreach ($f in $c.files) {
+        if (Test-Path $f) { $fileFound = $f; break }
+    }
+    # alguns componentes (ex: XClient/EDR) rodam como processo lancado por outro servico
+    # (mfemms), sem registro proprio no Service Manager do Windows - processo rodando
+    # ja basta para considerar o componente presente e funcional.
+    # outros (ex: DXL) sao plugin DLL carregado dentro do mfemms, sem processo/servico
+    # proprio nenhum - arquivo instalado em disco e a unica evidencia possivel.
+    $comp = [ordered]@{
+        label            = $c.label
+        service_found    = [bool]$svc
+        service_name     = if ($svc) { $svc.Name } else { $null }
+        service_status   = if ($svc) { $svc.Status.ToString() } else { $null }
+        service_starttype = if ($svc) { $svc.StartType.ToString() } else { $null }
+        process_running  = $procRunning
+        process_name     = $procNameFound
+        file_found       = $fileFound
+        present           = ([bool]$svc) -or $procRunning -or ([bool]$fileFound)
+    }
+    $result.components[$c.key] = $comp
+}
+
+# disco cheio trava qualquer agente silenciosamente - checagem unica, vale pra todos componentes
+$sysDrive = $env:SystemDrive.TrimEnd(':')
+$drv = Get-PSDrive -Name $sysDrive -ErrorAction SilentlyContinue
+if ($drv) {
+    $freePct = [math]::Round(($drv.Free / ($drv.Free + $drv.Used)) * 100, 1)
+    $result.disk_free_pct = $freePct
+    $result.disk_low      = ($freePct -lt 10)
+}
+
+# skew de relogio quebra validacao TLS silenciosamente para qualquer componente
+$w32tm = (w32tm /query /status 2>$null)
+$result.time_sync_raw = ($w32tm -join " | ")
+
+# eventos de erro recentes (48h) de qualquer componente Trellix/McAfee/FireEye
+$since = (Get-Date).AddHours(-48)
+$evts = Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$since} -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProviderName -match 'xagt|FireEye|Trellix|McAfee|masvc|macmnsvc' -and $_.LevelDisplayName -in @('Error','Critical') }
+$result.recent_agent_errors = @($evts | Select-Object -First 15 | ForEach-Object {
+    [ordered]@{
+        time     = $_.TimeCreated.ToString("o")
+        provider = $_.ProviderName
+        id       = $_.Id
+        message  = $_.Message.Substring(0, [Math]::Min(200, $_.Message.Length))
+    }
+})
+
+# ---------- 1b. CAPTURA DE PACOTES (so quando um endpoint falha - evidencia p/ Wireshark) ----------
+# ($script:IsAdmin ja foi checado e exigido no topo do script)
+
+$script:PktmonAvailable = [bool](Get-Command pktmon -ErrorAction SilentlyContinue)
+
+function Invoke-FailureCapture {
+    param([string]$TargetHost, [int]$TargetPort, [string]$Label, [string]$CaptureDir)
+
+    if (-not $script:IsAdmin) {
+        return @{ captured = $false; reason = "requer execucao como Administrador para captura de pacotes (pktmon)" }
+    }
+    if (-not $script:PktmonAvailable) {
+        return @{ captured = $false; reason = "pktmon nao disponivel neste Windows (requer Win10 1809+ / Server 2019+)" }
+    }
+
+    $ts = Get-Date -Format yyyyMMdd_HHmmss
+    $etl    = Join-Path $CaptureDir "pktmon_${Label}_$ts.etl"
+    $pcapng = Join-Path $CaptureDir "pktmon_${Label}_$ts.pcapng"
+
+    try {
+        pktmon filter remove 2>&1 | Out-Null
+        pktmon filter add -p $TargetPort 2>&1 | Out-Null
+        pktmon start --capture --pkt-size 256 -f $etl 2>&1 | Out-Null
+        Start-Sleep -Milliseconds 500
+        # gera trafego real durante a janela de captura (reproduz a falha)
+        1..3 | ForEach-Object {
+            Test-NetConnection -ComputerName $TargetHost -Port $TargetPort -WarningAction SilentlyContinue | Out-Null
+            Start-Sleep -Milliseconds 700
+        }
+        Start-Sleep -Seconds 2
+        pktmon stop 2>&1 | Out-Null
+        pktmon filter remove 2>&1 | Out-Null
+
+        if (Test-Path $etl) {
+            Remove-Item $pcapng -ErrorAction SilentlyContinue
+            pktmon etl2pcap $etl -o $pcapng 2>&1 | Out-Null
+            $captured = Test-Path $pcapng
+            return @{ captured = $captured; pcapng_path = if ($captured) { $pcapng } else { $null }; etl_path = $etl }
+        } else {
+            return @{ captured = $false; reason = "arquivo .etl nao foi gerado" }
+        }
+    } catch {
+        return @{ captured = $false; reason = $_.Exception.Message }
+    }
+}
+
+# ---------- 2. ENDPOINTS DE NUVEM TRELLIX (KB 000010077 + EDRF URL allow list + HX do tenant) ----------
+
+$ENDPOINTS = @(
+    @{ key = "trellix_iam";      label = "Trellix IAM (Common Services)";                 host = "iam.cloud.trellix.com";             port = 443 }
+    @{ key = "iam_registration"; label = "IAM Registration Service";                       host = "iam-rs.cloud.trellix.com";          port = 443 }
+    @{ key = "content_endpoint"; label = "Content Endpoint (CCS)";                         host = "content.endpoint.ccs-trellix.com";  port = 443 }
+    @{ key = "epo_saas";         label = "ePO SaaS REST API";                              host = "api.manage.trellix.com";            port = 443 }
+    @{ key = "direct2cloud";     label = "Direct2Cloud";                                   host = "d2c-$d2cRegion.manage.trellix.com"; port = 443 }
+    @{ key = "agent_handler";    label = "Agent Handler (TA->Agent Handler) - CRITICO";    host = "ah-$Region.manage.trellix.com";     port = 443 }
+    @{ key = "repository";       label = "Repository/CDN (TA->Repository, policy/DAT)";   host = "cdn-$Region.manage.trellix.com";    port = 443 }
+    @{ key = "dxl_broker";       label = "DXL Broker (HTTPS)";                             host = "dxl-$Region.manage.trellix.com";    port = 443 }
+    @{ key = "dxl_broker_mqtt";  label = "DXL Broker (MQTT)";                              host = "dxl-$Region.manage.trellix.com";    port = 8883 }
+    @{ key = "cds";              label = "Cloud Directory Service (AD Connector)";        host = "cds-$Region.manage.trellix.com";    port = 443 }
+    @{ key = "xdr_console";      label = "XDR Trellix Console";                            host = "xdr.trellix.com";                   port = 443 }
+    @{ key = "edr_workspace_ui"; label = "EDR Workspace UI";                               host = "ui.soc$socSuffix.trellix.com";      port = 443 }
+    @{ key = "edr_workspace_api"; label = "EDR Workspace API (databus/produce) - CRITICO - upload de trace/snapshot do xagt"; host = "api.soc$socSuffix.trellix.com"; port = 443 }
+    @{ key = "amcore_gti";       label = "AMCore/GTI (reputacao de arquivo sob demanda) - nao documentado oficialmente, confirmado via captura de pacotes"; host = "amcore-ens.rest.gti.trellix.com"; port = 443 }
+)
+if ($HXHost) {
+    $ENDPOINTS += @{ key = "hx_tenant"; label = "HX do tenant (EDR, console por tenant)"; host = $HXHost; port = $HXPort }
+}
+if ($HXAgentHost) {
+    $ENDPOINTS += @{ key = "hx_agent_msg"; label = "HX Agent Message Bus (agentMSG) - CRITICO - nao documentado oficialmente, canal real confirmado via captura de pacotes"; host = $HXAgentHost; port = 443; sni = "agentMSG.$HXAgentHost" }
+}
+
+# GTI (reputacao de arquivo/IP) - o Trellix Agent so faz resolucao DNS, nao mantem conexao
+$GTI_HOSTS = @("tie.gti.trellix.com", "tieserver.rest.gti.trellix.com")
+$result.gti_dns = [ordered]@{}
+foreach ($gh in $GTI_HOSTS) {
+    try {
+        $d = Resolve-DnsName -Name $gh -ErrorAction Stop
+        $result.gti_dns[$gh] = @{ resolved = $true; ips = @($d | Where-Object { $_.IPAddress } | Select-Object -ExpandProperty IPAddress) }
+    } catch {
+        $result.gti_dns[$gh] = @{ resolved = $false; error = $_.Exception.Message }
+    }
+}
+
+foreach ($ep in $ENDPOINTS) {
+    $epResult = [ordered]@{ label = $ep.label; host = $ep.host; port = $ep.port }
+
+    try {
+        $dns = Resolve-DnsName -Name $ep.host -ErrorAction Stop
+        $epResult.dns_resolved = $true
+        $epResult.dns_ips = @($dns | Where-Object { $_.IPAddress } | Select-Object -ExpandProperty IPAddress)
+    } catch {
+        $epResult.dns_resolved = $false
+        $epResult.dns_error = $_.Exception.Message
+    }
+
+    $tcp = Test-NetConnection -ComputerName $ep.host -Port $ep.port -WarningAction SilentlyContinue
+    $epResult.tcp_connected  = $tcp.TcpTestSucceeded
+    $epResult.remote_address = "$($tcp.RemoteAddress)"
+
+    $tlsOk = $false
+    $tlsError = $null
+    $script:lastSeenCert = $null
+    $script:lastSeenPolicyErrors = $null
+    if ($epResult.tcp_connected) {
+        # validacao REAL de cadeia de certificado (equivalente ao "Verify return code"
+        # do openssl no Linux) - rejeita se a cadeia nao fechar na raiz confiavel,
+        # nao aceita qualquer certificado (isso mascararia problema real de MITM/proxy)
+        $validationCallback = {
+            param($certSender, $cert, $chain, $sslPolicyErrors)
+            $script:lastSeenCert = $cert
+            $script:lastSeenPolicyErrors = $sslPolicyErrors
+            return $sslPolicyErrors -eq [System.Net.Security.SslPolicyErrors]::None
+        }
+        try {
+            $client = New-Object System.Net.Sockets.TcpClient
+            $client.Connect($ep.host, $ep.port)
+            $sslStream = New-Object System.Net.Security.SslStream($client.GetStream(), $false, $validationCallback)
+            # SNI pode divergir do host DNS real (ex: hx_agent_msg - "agentMSG." e so roteamento
+            # TLS, nao existe como subdominio DNS proprio - confirmado via nslookup)
+            $sniName = if ($ep.sni) { $ep.sni } else { $ep.host }
+            $sslStream.AuthenticateAsClient($sniName)
+            $tlsOk = $true
+            $epResult.tls_protocol     = $sslStream.SslProtocol.ToString()
+            $epResult.tls_cert_subject = $sslStream.RemoteCertificate.Subject
+            $sslStream.Close()
+            $client.Close()
+        } catch {
+            $tlsError = $_.Exception.Message
+            if ($script:lastSeenPolicyErrors -and $script:lastSeenPolicyErrors -ne [System.Net.Security.SslPolicyErrors]::None) {
+                $tlsError = "$($script:lastSeenPolicyErrors) ($tlsError)"
+            }
+            if ($script:lastSeenCert) { $epResult.tls_cert_subject = $script:lastSeenCert.Subject }
+        }
+    }
+    $epResult.tls_handshake_ok = $tlsOk
+    if ($tlsError) { $epResult.tls_error = $tlsError }
+
+    # DXL Broker e o HX Agent Message Bus usam PKI propria/interna da Trellix/FireEye
+    # (DXL: certificado tipico CN=localhost; hx_agent_msg: certificado O=FIREEYE,
+    # CN=<id>-sfs.crt.uid, confirmado via openssl s_client com "Verify return code: 21
+    # unable to verify the first certificate") - falha de validacao de cadeia nesses
+    # endpoints especificamente NAO e bloqueio de rede, e esperado por design (o
+    # proprio agente valida esse certificado por pinning, nao via cadeia CA publica)
+    $isPinnedPki = $ep.key -in @("dxl_broker", "dxl_broker_mqtt", "hx_agent_msg")
+    $epResult.status = if (-not $epResult.dns_resolved) { "REDE - DNS nao resolve" }
+        elseif (-not $epResult.tcp_connected) { "REDE - porta $($ep.port) inacessivel" }
+        elseif (-not $tlsOk -and $isPinnedPki) { "OK (TLS nao validado por CA publica - esperado para este endpoint, que usa PKI propria da Trellix/FireEye; TCP conecta normalmente)" }
+        elseif (-not $tlsOk) { "REDE - TLS falha: $tlsError" }
+        else { "OK" }
+
+    # endpoint com falha -> captura de pacotes automatica (evidencia de onde trava: rede local vs Trellix)
+    if (-not $epResult.status.StartsWith("OK")) {
+        $epResult.packet_capture = Invoke-FailureCapture -TargetHost $ep.host -TargetPort $ep.port -Label $ep.key -CaptureDir $OutDir
+    }
+
+    $result.endpoints[$ep.key] = $epResult
+}
+
+# ---------- 2b. VALIDACAO DE COMUNICACAO REAL POR MODULO (-ValidateComm) ----------
+
+$result.comm_validation = [ordered]@{}
+
+if ($ValidateComm) {
+    Write-Host ""
+    Write-Host "-- VALIDACAO DE COMUNICACAO REAL POR MODULO --"
+
+    # mapeia componente -> endpoints conhecidos (pra cruzar IP de conexao ativa com destino esperado)
+    $componentEndpointMap2 = @{
+        agent_epo = @("agent_handler", "epo_saas", "repository", "cds")
+        edr_hx    = @("hx_agent_msg", "hx_tenant", "edr_workspace_api", "edr_workspace_ui")
+        dxl       = @("dxl_broker", "dxl_broker_mqtt")
+    }
+    $componentProcNames = @{
+        agent_epo = @("macmnsvc", "masvc", "McAfeeFramework")
+        edr_hx    = @("xclient", "xclientppl", "mfemvedr", "xagt")
+        dxl       = @("mfemms")  # DXL roda como plugin dentro do mfemms, sem processo proprio
+    }
+    # intervalo TIPICO de check-in de cada modulo (padrao de fabrica, pode variar por
+    # politica) - usado so pra calibrar a confianca do veredito, nao e um valor exato
+    # confirmado pra este tenant. agente/ePO costuma ser o mais espacado (ate 60min),
+    # EDR mais frequente, DXL e desenhado pra ficar quase sempre conectado.
+    $componentExpectedIntervalSec = @{
+        agent_epo = 3600
+        edr_hx    = 300
+        dxl       = 60
+    }
+
+    # resolve PIDs + IPs conhecidos de cada componente presente (uma vez, antes da amostragem)
+    $compPids = @{}
+    $compKnownIps = @{}
+    foreach ($key in $result.components.Keys) {
+        $comp = $result.components[$key]
+        if (-not $comp.present) {
+            $result.comm_validation[$key] = [ordered]@{ validated = $false; reason = "componente nao presente nesta maquina" }
+            Write-Host "  $($comp.label): componente nao presente - nao ha o que validar"
+            continue
+        }
+        $pids = @()
+        foreach ($pn in $componentProcNames[$key]) {
+            $procs = Get-Process -Name $pn -ErrorAction SilentlyContinue
+            if ($procs) { $pids += @($procs | Select-Object -ExpandProperty Id) }
+        }
+        if (-not $pids) {
+            $result.comm_validation[$key] = [ordered]@{ validated = $false; reason = "processo nao encontrado para validar conexoes" }
+            Write-Host "  $($comp.label): processo nao encontrado - nao foi possivel validar conexoes ativas"
+            continue
+        }
+        $compPids[$key] = $pids
+        $knownIps = @()
+        foreach ($epKey in $componentEndpointMap2[$key]) {
+            $epEntry = $result.endpoints[$epKey]
+            if ($epEntry -and $epEntry.dns_ips) { $knownIps += $epEntry.dns_ips }
+        }
+        $compKnownIps[$key] = $knownIps
+    }
+
+    # ---- captura de pacotes (bonus, SO EXIGE Administrador - sempre que possivel,
+    # roda em paralelo com a amostragem abaixo pra nao dobrar o tempo de espera) ----
+    $pcapJob = $null
+    $etl = $null
+    if ($script:IsAdmin -and $script:PktmonAvailable) {
+        $ts = Get-Date -Format yyyyMMdd_HHmmss
+        $etl = Join-Path $OutDir "pktmon_validate_all_$ts.etl"
+        try {
+            pktmon filter remove 2>&1 | Out-Null
+            pktmon filter add -p 443 2>&1 | Out-Null
+            pktmon filter add -p 8883 2>&1 | Out-Null
+            pktmon start --capture --pkt-size 256 -f $etl 2>&1 | Out-Null
+            Write-Host "  (admin detectado - captura de pacotes rodando em paralelo com a amostragem)"
+        } catch {
+            $result.comm_validation_pcap_error = $_.Exception.Message
+            $etl = $null
+        }
+    } else {
+        $result.comm_validation_pcap_error = "requer Administrador para captura de pacotes (pktmon) - usando SOMENTE amostragem de conexao (nao precisa de admin)"
+        Write-Host "  captura de pacotes (pcap) nao realizada: requer Administrador. Usando amostragem de conexao ao longo do tempo (nao precisa de admin) como evidencia."
+    }
+
+    # ---- FORCA COMUNICACAO EM TEMPO REAL (Agente/ePO) ----
+    # McAfee/Trellix Agent tem CLI documentada pra forcar ASC (Agent-Server
+    # Communication) na hora, sem esperar o ciclo natural (pode ser ate 60min por
+    # padrao de fabrica). Isso resolve o problema de "preciso de resposta agora,
+    # nao em 1 hora" - dispara o check-in e confere o resultado em segundos.
+    $cmdAgentPaths = @(
+        "C:\Program Files\McAfee\Agent\x86\cmdagent.exe",
+        "C:\Program Files\McAfee\Agent\cmdagent.exe",
+        "C:\Program Files (x86)\McAfee\Agent\cmdagent.exe",
+        "C:\Program Files\Trellix\Agent\x86\cmdagent.exe",
+        "C:\Program Files\Trellix\Agent\cmdagent.exe"
+    )
+    $cmdAgentPath = $cmdAgentPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $agentForced = $false
+
+    if ($result.components['agent_epo'].present) {
+        if ($cmdAgentPath) {
+            Write-Host "  Forcando comunicacao imediata do Agente/ePO via cmdagent.exe /C (nao precisa esperar o ciclo de ASC)..."
+            try {
+                $proc = Start-Process -FilePath $cmdAgentPath -ArgumentList "/C" -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
+                $result.agent_force_checkin = [ordered]@{ triggered = $true; path = $cmdAgentPath; exit_code = $proc.ExitCode }
+                Write-Host "    cmdagent.exe /C executado (exit code $($proc.ExitCode))"
+                $agentForced = $true
+                Start-Sleep -Seconds 3   # da tempo do handshake inicial antes de comecar a amostrar
+            } catch {
+                $result.agent_force_checkin = [ordered]@{ triggered = $false; error = $_.Exception.Message }
+                Write-Host "    cmdagent.exe encontrado mas falhou ao executar: $($_.Exception.Message)"
+            }
+        } else {
+            $result.agent_force_checkin = [ordered]@{ triggered = $false; reason = "cmdagent.exe nao encontrado nesta maquina" }
+            Write-Host "  cmdagent.exe nao encontrado - nao foi possivel forcar comunicacao imediata do Agente (vai depender do ciclo natural de ASC)"
+        }
+    }
+
+    # ---- amostragem de conexao real ao longo do tempo - PROVA SEM PRECISAR DE ADMIN ----
+    # Pega snapshot das conexoes estabelecidas de cada processo a cada $sampleInterval
+    # segundos, durante $CaptureSeconds no total. Gera um log com timestamp mostrando
+    # se a conexao pro endpoint esperado persistiu, reconectou, ou nunca apareceu -
+    # evidencia documentada e reproduzivel de comunicacao real (ou de bloqueio).
+    $sampleInterval = 3
+    $numSamples = [Math]::Max(1, [Math]::Floor($CaptureSeconds / $sampleInterval))
+    Write-Host "  Monitorando conexoes reais por $CaptureSeconds segundos (amostra a cada ${sampleInterval}s, $numSamples amostras)..."
+
+    $sampleLog = @{}
+    foreach ($key in $compPids.Keys) { $sampleLog[$key] = @() }
+
+    for ($i = 0; $i -lt $numSamples; $i++) {
+        $sampleTime = (Get-Date).ToUniversalTime().ToString("o")
+        foreach ($key in $compPids.Keys) {
+            $liveConns = @()
+            foreach ($p in $compPids[$key]) {
+                # sem filtro de -State: conexao curta (connect->envia->fecha, comum em
+                # check-in periodico) pode nunca ser pega como "Established" exatamente
+                # no instante da amostra - TimeWait/CloseWait/SynSent tambem contam como
+                # evidencia de atividade recente, nao so socket permanentemente aberto
+                $conns = Get-NetTCPConnection -OwningProcess $p -ErrorAction SilentlyContinue
+                if ($conns) { $liveConns += $conns }
+            }
+            $relevantConns = @($liveConns | Where-Object { $_.RemotePort -in @(443, 8883) })
+            $matchedKnown = @($relevantConns | Where-Object { $_.RemoteAddress -in $compKnownIps[$key] })
+            $sampleLog[$key] += [ordered]@{
+                time             = $sampleTime
+                connected_known  = [bool]$matchedKnown
+                endpoints        = @($relevantConns | ForEach-Object { "$($_.LocalPort)->$($_.RemoteAddress):$($_.RemotePort) [$($_.State)]" })
+            }
+        }
+        if ($i -lt ($numSamples - 1)) { Start-Sleep -Seconds $sampleInterval }
+    }
+
+    foreach ($key in $compPids.Keys) {
+        $comp = $result.components[$key]
+        $samples = $sampleLog[$key]
+        $hitCount = @($samples | Where-Object { $_.connected_known }).Count
+        $distinctEndpoints = @($samples | ForEach-Object { $_.endpoints } | Where-Object { $_ } | Select-Object -Unique)
+        $validated = $hitCount -gt 0
+        $expectedInterval = $componentExpectedIntervalSec[$key]
+        # so declara falha CONFIRMADA se a janela observada for maior que o intervalo
+        # esperado de check-in desse modulo - senao, zero hits pode ser so timing (nao
+        # deu tempo de pegar o proximo check-in), e o resultado e inconclusivo.
+        # EXCECAO: se forcamos o check-in agora (cmdagent.exe /C), nao dependemos mais
+        # do ciclo natural - a janela curta ja e suficiente pra ser conclusiva.
+        $windowSufficient = ($CaptureSeconds -ge $expectedInterval) -or ($key -eq "agent_epo" -and $agentForced)
+        $confidence = if ($validated) { "confirmado" } elseif ($windowSufficient) { "confirmado" } else { "inconclusivo" }
+
+        $entry = [ordered]@{
+            pids                    = $compPids[$key]
+            samples                 = $samples
+            hit_count               = $hitCount
+            sample_count            = $samples.Count
+            distinct_endpoints_seen = $distinctEndpoints
+            expected_interval_sec   = $expectedInterval
+            window_sufficient       = $windowSufficient
+            confidence              = $confidence
+            validated               = $validated
+        }
+        $result.comm_validation[$key] = $entry
+
+        $forcedNote = if ($key -eq "agent_epo" -and $agentForced) { " [check-in FORCADO via cmdagent.exe - nao dependeu do ciclo natural]" } else { "" }
+        if ($validated) {
+            Write-Host "  $($comp.label): COMUNICACAO CONFIRMADA - presente em $hitCount de $($samples.Count) amostras. Destinos vistos: $($distinctEndpoints -join ', ')$forcedNote"
+        } elseif ($windowSufficient) {
+            Write-Host "  $($comp.label): SEM NENHUMA CONEXAO em $CaptureSeconds s - FALHA CONFIRMADA$forcedNote"
+        } else {
+            $sugerido = $expectedInterval
+            Write-Host "  $($comp.label): sem conexao observada em $CaptureSeconds s, mas intervalo esperado desse modulo e ~${expectedInterval}s - INCONCLUSIVO, nao e falha confirmada. Rode com -CaptureSeconds $sugerido para confirmar de verdade."
+        }
+    }
+
+    # finaliza a captura de pacotes (se estava rodando) depois que a amostragem terminou
+    if ($etl) {
+        $pcapng = $etl -replace '\.etl$', '.pcapng'
+        try {
+            pktmon stop 2>&1 | Out-Null
+            pktmon filter remove 2>&1 | Out-Null
+            if (Test-Path $etl) {
+                Remove-Item $pcapng -ErrorAction SilentlyContinue
+                pktmon etl2pcap $etl -o $pcapng 2>&1 | Out-Null
+                if (Test-Path $pcapng) {
+                    $result.comm_validation_pcap = $pcapng
+                    Write-Host "  >> captura de pacotes (bonus) salva: $pcapng"
+                }
+            }
+        } catch {
+            $result.comm_validation_pcap_error = $_.Exception.Message
+        }
+    }
+}
+
+# proxy (vale para todos os endpoints)
+$proxy = netsh winhttp show proxy
+$result.winhttp_proxy = ($proxy -join " | ")
+$ieProxy = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
+if ($ieProxy) {
+    $result.ie_proxy_enabled = [bool]$ieProxy.ProxyEnable
+    $result.ie_proxy_server  = $ieProxy.ProxyServer
+}
+
+# firewall local bloqueando qualquer processo Trellix/McAfee/FireEye
+$fwRules = Get-NetFirewallRule -Direction Outbound -Action Block -Enabled True -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -match 'xagt|FireEye|Trellix|McAfee|masvc|macmnsvc|dxl' }
+$result.local_firewall_blocking_rules = @($fwRules | Select-Object -ExpandProperty DisplayName)
+
+# ---------- 3. VEREDITO POR COMPONENTE ----------
+
+$componentVerdicts = [ordered]@{}
+# edr_hx depende de endpoints possiveis: o console por tenant (hx_tenant, se detectado)
+# e o canal real de telemetria/snapshot do xagt (edr_workspace_api) - falha em qualquer
+# um ja justifica investigar REDE nesse componente
+$endpointMap = @{
+    agent_epo = @("agent_handler")
+    edr_hx    = @("hx_tenant", "edr_workspace_api")
+    dxl       = @("dxl_broker")
+}
+
+foreach ($key in $result.components.Keys) {
+    $comp = $result.components[$key]
+    $relatedEps = @($endpointMap[$key] | ForEach-Object { $result.endpoints[$_] } | Where-Object { $_ })
+    $failingEp = $relatedEps | Where-Object { -not $_.status.StartsWith("OK") } | Select-Object -First 1
+
+    if (-not $comp.present) {
+        $v = "SISTEMA_OPERACIONAL - nem servico, processo ou arquivo instalado encontrados nesta maquina"
+    }
+    elseif ($comp.service_found -and $comp.service_status -ne "Running") {
+        $v = "SISTEMA_OPERACIONAL - servico $($comp.service_name) parado (status: $($comp.service_status))"
+    }
+    elseif ($result.disk_low) {
+        $v = "SISTEMA_OPERACIONAL - disco cheio ($($result.disk_free_pct)% livre)"
+    }
+    elseif ($failingEp) {
+        $v = "$($failingEp.label): $($failingEp.status)"
+    }
+    elseif ($result.local_firewall_blocking_rules.Count -gt 0) {
+        $v = "SISTEMA_OPERACIONAL - firewall local com regra bloqueando"
+    }
+    else {
+        $v = "OK"
+    }
+    $componentVerdicts[$key] = $v
+}
+$result.component_verdicts = $componentVerdicts
+
+$failing = $componentVerdicts.GetEnumerator() | Where-Object { $_.Value -ne "OK" }
+if ($failing) {
+    $result.verdict = ($failing | ForEach-Object { "$($result.components[$_.Key].label): $($_.Value)" }) -join "  |  "
+} else {
+    $result.verdict = "TODOS OS COMPONENTES OK - Agente/ePO, EDR/HX e DXL comunicando normalmente com a nuvem Trellix"
+}
+
+# ---------- 4. SAIDA ----------
+
+$outFile = Join-Path $OutDir "trellix_diag_$($env:COMPUTERNAME)_$(Get-Date -Format yyyyMMdd_HHmmss).json"
+$result | ConvertTo-Json -Depth 8 | Out-File -FilePath $outFile -Encoding utf8
+
+Write-Host "=============================================="
+Write-Host "HOST: $($result.hostname)"
+Write-Host "=============================================="
+Write-Host ""
+Write-Host "-- COMPONENTES LOCAIS --"
+foreach ($key in $result.components.Keys) {
+    $comp = $result.components[$key]
+    $v = $componentVerdicts[$key]
+    Write-Host "  $($comp.label): servico=$($comp.service_found) status=$($comp.service_status) processo=$($comp.process_running)($($comp.process_name)) arquivo=$($comp.file_found)  =>  $v"
+}
+Write-Host ""
+Write-Host "-- ENDPOINTS DE NUVEM --"
+foreach ($key in $result.endpoints.Keys) {
+    $ep = $result.endpoints[$key]
+    Write-Host "  $($ep.label) ($($ep.host)): DNS=$($ep.dns_resolved) TCP=$($ep.tcp_connected) TLS=$($ep.tls_handshake_ok)  =>  $($ep.status)"
+    if ($ep.packet_capture) {
+        if ($ep.packet_capture.captured) {
+            Write-Host "    >> captura de pacotes salva: $($ep.packet_capture.pcapng_path) (abrir no Wireshark)"
+        } else {
+            Write-Host "    >> captura de pacotes nao realizada: $($ep.packet_capture.reason)"
+        }
+    }
+}
+Write-Host ""
+Write-Host "-- GTI (resolucao DNS, sem conexao persistente) --"
+foreach ($gh in $result.gti_dns.Keys) {
+    $g = $result.gti_dns[$gh]
+    Write-Host "  $gh : resolve=$($g.resolved)"
+}
+Write-Host ""
+Write-Host "Disco livre: $($result.disk_free_pct)%"
+Write-Host "Proxy WinHTTP: $($result.winhttp_proxy)"
+Write-Host ""
+Write-Host "=============================================="
+Write-Host "VEREDITO GERAL: $($result.verdict)"
+Write-Host "=============================================="
+Write-Host "Resultado salvo em: $outFile"
+
+if ($ValidateComm) {
+    Write-Host ""
+    Write-Host "=============================================="
+    Write-Host "   RELATORIO DE VALIDACAO DE COMUNICACAO REAL"
+    Write-Host "=============================================="
+    Write-Host "Host: $($result.hostname)  |  Janela monitorada: $CaptureSeconds segundos  |  $(Get-Date -Format 'dd/MM/yyyy HH:mm:ss')"
+    Write-Host ""
+
+    $anyFailure = $false
+    $anyInconclusive = $false
+    $anySkipped = $false
+    foreach ($key in $result.comm_validation.Keys) {
+        $v = $result.comm_validation[$key]
+        $comp = $result.components[$key]
+        $label = $comp.label
+
+        if ($v.reason) {
+            $anySkipped = $true
+            Write-Host ("  [{0,-24}] N/A         - {1}" -f $label, $v.reason) -ForegroundColor DarkGray
+            continue
+        }
+
+        if ($v.validated) {
+            Write-Host ("  [{0,-24}] OK          - comunicando ({1}/{2} amostras) -> {3}" -f $label, $v.hit_count, $v.sample_count, ($v.distinct_endpoints_seen -join '; ')) -ForegroundColor Green
+        } elseif ($v.window_sufficient) {
+            $anyFailure = $true
+            Write-Host ("  [{0,-24}] FALHA       - 0 de {1} amostras em {2}s (> intervalo esperado ~{3}s) - CONFIRMADO" -f $label, $v.sample_count, $CaptureSeconds, $v.expected_interval_sec) -ForegroundColor Red
+        } else {
+            $anyInconclusive = $true
+            Write-Host ("  [{0,-24}] INCONCLUSIVO - 0 em {1}s, mas intervalo esperado e ~{2}s (janela curta demais). Rode com -CaptureSeconds {2}" -f $label, $CaptureSeconds, $v.expected_interval_sec) -ForegroundColor Yellow
+        }
+    }
+
+    Write-Host ""
+    Write-Host "----------------------------------------------"
+    if ($anyFailure) {
+        Write-Host "VEREDITO: FALHA DE REDE CONFIRMADA em um ou mais modulos acima." -ForegroundColor Red
+        Write-Host ""
+        Write-Host "Evidencia: o processo do modulo esta rodando normalmente (sistema operacional OK)," -ForegroundColor Red
+        Write-Host "mas NENHUMA conexao de rede foi observada para o destino Trellix esperado durante uma" -ForegroundColor Red
+        Write-Host "janela MAIOR que o intervalo de check-in tipico desse modulo (amostras repetidas, nao" -ForegroundColor Red
+        Write-Host "um unico instante isolado). Isso e consistente com bloqueio de rede (firewall/proxy/" -ForegroundColor Red
+        Write-Host "SSL-inspection) especifico desse(s) modulo(s) - nao com falha de instalacao." -ForegroundColor Red
+    }
+    if ($anyInconclusive) {
+        Write-Host ""
+        Write-Host "ATENCAO: um ou mais modulos ficaram INCONCLUSIVOS - nao houve tempo suficiente" -ForegroundColor Yellow
+        Write-Host "de observacao pra confirmar ou descartar falha (o intervalo de check-in esperado" -ForegroundColor Yellow
+        Write-Host "e maior que a janela usada). Rode de novo com -CaptureSeconds maior conforme sugerido" -ForegroundColor Yellow
+        Write-Host "acima antes de tirar conclusao sobre esse(s) modulo(s)." -ForegroundColor Yellow
+    }
+    if (-not $anyFailure -and -not $anyInconclusive) {
+        if ($anySkipped -and (@($result.comm_validation.Values | Where-Object { $_.validated }).Count -eq 0)) {
+            Write-Host "VEREDITO: nenhum modulo presente para validar nesta maquina." -ForegroundColor DarkGray
+        } else {
+            Write-Host "VEREDITO: TODOS OS MODULOS PRESENTES ESTAO COMUNICANDO NORMALMENTE." -ForegroundColor Green
+            Write-Host "Confirmado por amostragem repetida de conexao real ao longo de $CaptureSeconds segundos," -ForegroundColor Green
+            Write-Host "nao apenas um teste de porta isolado." -ForegroundColor Green
+        }
+    }
+    if ($result.comm_validation_pcap) {
+        Write-Host ""
+        Write-Host "Evidencia adicional (captura de pacotes, bonus): $($result.comm_validation_pcap)"
+    } elseif ($result.comm_validation_pcap_error) {
+        Write-Host ""
+        Write-Host "Captura de pacotes (pcap) nao gerada: $($result.comm_validation_pcap_error)" -ForegroundColor DarkGray
+    }
+    Write-Host "=============================================="
+}
