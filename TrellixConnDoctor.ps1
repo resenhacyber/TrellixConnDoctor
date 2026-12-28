@@ -793,6 +793,28 @@ if ($ValidateComm) {
         Write-Host "  captura de pacotes (pcap) nao realizada: requer Administrador. Usando amostragem de conexao ao longo do tempo (nao precisa de admin) como evidencia."
     }
 
+    # ---- LINHA DE BASE: snapshot ANTES de disparar o cmdagent ----
+    # Sem isso, uma conexao vista logo apos o comando e ambigua - pode ter sido
+    # causada pelo comando, ou pode ja existir de algum ciclo anterior. Registrar o
+    # estado ANTES prova com clareza o que mudou DEPOIS - "nao tinha nada, disparei
+    # o comando, apareceu" e muito mais forte que so "apareceu".
+    $allKnownIps = @($result.endpoints.Values | ForEach-Object { $_.dns_ips } | Where-Object { $_ } | Select-Object -Unique)
+    $baselineTime = (Get-Date).ToUniversalTime().ToString("o")
+    $baselineConns = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -in @(443, 8883) -and $_.RemoteAddress -in $allKnownIps })
+    $result.agent_force_checkin_baseline = [ordered]@{
+        time        = $baselineTime
+        connections = @($baselineConns | ForEach-Object {
+            $procName = try { (Get-Process -Id $_.OwningProcess -ErrorAction Stop).ProcessName } catch { "pid-$($_.OwningProcess)" }
+            "$procName -> $($_.RemoteAddress):$($_.RemotePort) [$($_.State)]"
+        })
+    }
+    if ($baselineConns.Count -gt 0) {
+        Write-Host "  linha de base (ANTES do cmdagent): $($baselineConns.Count) conexao(oes) ja existente(s) pro Trellix:"
+        $result.agent_force_checkin_baseline.connections | ForEach-Object { Write-Host "    $_" }
+    } else {
+        Write-Host "  linha de base (ANTES do cmdagent): nenhuma conexao existente pro Trellix no momento"
+    }
+
     # ---- FORCA COMUNICACAO EM TEMPO REAL (Agente/ePO) ----
     # McAfee/Trellix Agent tem CLI documentada pra forcar ASC (Agent-Server
     # Communication) na hora, sem esperar o ciclo natural (pode ser ate 60min por
@@ -929,7 +951,7 @@ if ($ValidateComm) {
     # o PID certo de antemao (achado em campo real: "Agente/ePO" deu zero hits mesmo com
     # tudo confirmado OK por outros meios - suspeita de que o processo monitorado pode
     # estar errado, sem conseguir confirmar so com a lista de PIDs pre-definida).
-    $allKnownIps = @($result.endpoints.Values | ForEach-Object { $_.dns_ips } | Where-Object { $_ } | Select-Object -Unique)
+    # ($allKnownIps ja foi calculado antes, pra linha de base - reaproveitado aqui)
     $globalSightings = @{}
 
     for ($i = 0; $i -lt $numSamples; $i++) {

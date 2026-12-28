@@ -729,6 +729,42 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
     COMP_KNOWN_IPS[edr_hx]="${EP_IPS[hx_agent_msg]},${EP_IPS[hx]},${EP_IPS[edr_api]},${EP_IPS[edr_ui]}"
     COMP_KNOWN_IPS[dxl]="${EP_IPS[dxl]},${EP_IPS[dxl_mqtt]}"
 
+    all_known_ips=""
+    for k in "${!EP_IPS[@]}"; do all_known_ips="${all_known_ips},${EP_IPS[$k]}"; done
+
+    # ---- LINHA DE BASE: snapshot ANTES de disparar o cmdagent ----
+    # Sem isso, uma conexao vista logo apos o comando e ambigua - pode ter sido causada
+    # pelo comando, ou pode ja existir de algum ciclo anterior. Registrar o estado ANTES
+    # prova com clareza o que mudou DEPOIS - "nao tinha nada, disparei o comando,
+    # apareceu" e muito mais forte que so "apareceu".
+    BASELINE_CONNS=""
+    SS_BASELINE=$($SUDO_PREFIX ss -tnp 2>/dev/null)
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        state=$(echo "$line" | awk '{print $1}')
+        remote=$(echo "$line" | awk '{print $5}')
+        [ -z "$remote" ] && continue
+        case "$remote" in
+            *:443|*:8883) : ;;
+            *) continue ;;
+        esac
+        IFS=',' read -ra base_ip_list <<< "$all_known_ips"
+        for ip in "${base_ip_list[@]}"; do
+            [ -z "$ip" ] && continue
+            if echo "$remote" | grep -qF "$ip"; then
+                pidinfo=$(echo "$line" | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
+                procname=$(echo "$line" | grep -oE '\(\("[^"]+"' | head -1 | tr -d '(("' )
+                BASELINE_CONNS="${BASELINE_CONNS}${procname:-pid-$pidinfo} -> ${remote} [${state}]; "
+            fi
+        done
+    done <<< "$SS_BASELINE"
+    if [ -n "$BASELINE_CONNS" ]; then
+        echo "  linha de base (ANTES do cmdagent): conexao(oes) ja existente(s) pro Trellix:"
+        echo "$BASELINE_CONNS" | tr ';' '\n' | sed '/^ *$/d' | sed 's/^/    /'
+    else
+        echo "  linha de base (ANTES do cmdagent): nenhuma conexao existente pro Trellix no momento"
+    fi
+
     # ---- FORCA COMUNICACAO EM TEMPO REAL (Agente/ePO) ----
     # McAfee/Trellix Agent tem CLI nativa pra forcar ASC na hora (cmdagent), em vez
     # de esperar o ciclo natural (pode ser ate 60min por padrao de fabrica).
@@ -828,8 +864,7 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
     # certo de antemao (achado em campo real: "Agente/ePO" deu zero hits mesmo com tudo
     # confirmado OK por outros meios - sem essa varredura nao da pra saber se o processo
     # monitorado e o errado ou se e falha de verdade).
-    all_known_ips=""
-    for k in "${!EP_IPS[@]}"; do all_known_ips="${all_known_ips},${EP_IPS[$k]}"; done
+    # ($all_known_ips ja foi calculado antes, pra linha de base - reaproveitado aqui)
     GLOBAL_SIGHTINGS=""
 
     for (( i=0; i<NUM_SAMPLES; i++ )); do
@@ -1045,6 +1080,7 @@ cat > "$OUTFILE" <<EOF
   "comm_validation": {${COMM_VALIDATION_JSON}
   },
   "agent_force_checkin": ${AGENT_FORCE_CHECKIN_JSON},
+  "agent_force_checkin_baseline": "$(echo "${BASELINE_CONNS:-}" | sed 's/"/\\"/g')",
   "global_process_sightings": "$(echo "${GLOBAL_SIGHTINGS:-}" | sed 's/"/\\"/g')",
   "disk_free_pct": ${DISK_FREE_PCT:-null},
   "disk_low": $DISK_LOW,
