@@ -367,19 +367,83 @@ function Get-PreferredIP {
 
 function Connect-TcpWithTimeout {
     param([string]$IpOrHost, [int]$Port, [int]$TimeoutMs = 5000)
+    # classifica o tipo de falha, nao so "conectou ou nao": timeout (pacote sumiu no
+    # caminho - bloqueio silencioso/blackhole, tipico de firewall dropando sem avisar)
+    # e bem diferente de RST (alguem respondeu ativamente recusando) e de unreachable
+    # (sem rota pro destino) - cada um aponta pra uma causa raiz diferente
     $client = New-Object System.Net.Sockets.TcpClient
     try {
         $iar = $client.BeginConnect($IpOrHost, $Port, $null, $null)
-        $connected = $iar.AsyncWaitHandle.WaitOne($TimeoutMs)
-        if (-not $connected -or -not $client.Connected) {
+        $completed = $iar.AsyncWaitHandle.WaitOne($TimeoutMs)
+        if (-not $completed) {
+            # genuino timeout - operacao ainda pendente apos esperar, ninguem respondeu
             $client.Close()
-            return $null, "timeout apos ${TimeoutMs}ms conectando em ${IpOrHost}:${Port}"
+            return $null, "timeout apos ${TimeoutMs}ms conectando em ${IpOrHost}:${Port}", "timeout"
         }
+        # completou dentro do prazo - pode ter sido sucesso OU falha rapida (ex: RST) -
+        # SEMPRE chama EndConnect pra saber qual dos dois foi de verdade (achado em teste:
+        # WaitOne retorna true pra conexao recusada rapido tambem, nao so pra sucesso -
+        # sem chamar EndConnect aqui, RST era classificado errado como "timeout")
         $client.EndConnect($iar)
-        return $client, $null
+        return $client, $null, $null
     } catch {
         $client.Close()
-        return $null, $_.Exception.Message
+        $category = "other"
+        $inner = $_.Exception.InnerException
+        if ($inner -is [System.Net.Sockets.SocketException]) {
+            $category = switch ($inner.SocketErrorCode) {
+                "ConnectionRefused" { "rst" }
+                "HostUnreachable"   { "unreachable" }
+                "NetworkUnreachable" { "unreachable" }
+                "TimedOut"          { "timeout" }
+                default             { "other" }
+            }
+        }
+        return $null, $_.Exception.Message, $category
+    }
+}
+
+# heuristica de deteccao de MITM/SSL-inspection: o emissor (CA) de um certificado que
+# fecha cadeia valida pode nao ser quem deveria - um proxy corporativo com CA interna
+# instalada como confiavel no Windows passa na validacao de cadeia silenciosamente.
+# Em vez de tentar fixar o emissor exato esperado por endpoint (dado que a gente nao
+# validou empiricamente pra todos), sinalizamos dois casos: (a) emissor bate com produto
+# conhecido de inspecao SSL corporativa, ou (b) emissor nao bate com nenhuma CA publica
+# grande conhecida - os dois sao motivo de olhar mais de perto, nao prova definitiva.
+$KNOWN_INSPECTION_PROXY_SIGNATURES = @("zscaler", "palo alto", "fortinet", "forcepoint",
+    "blue coat", "bluecoat", "netskope", "menlo security", "cisco umbrella", "websense",
+    "sonicwall", "barracuda", "sophos", "ssl inspection", "web gateway", "proxy ca")
+$KNOWN_PUBLIC_CA_SIGNATURES = @("digicert", "sectigo", "globalsign", "let's encrypt",
+    "isrg", "amazon", "google trust", "microsoft", "godaddy", "entrust", "identrust",
+    "comodo", "starfield", "usertrust", "baltimore", "verisign", "thawte", "geotrust")
+
+function Test-CertIssuerTrust {
+    param([string]$Issuer)
+    if (-not $Issuer) { return $null }
+    $issuerLower = $Issuer.ToLower()
+    foreach ($sig in $KNOWN_INSPECTION_PROXY_SIGNATURES) {
+        if ($issuerLower -match [regex]::Escape($sig)) {
+            return "SUSPEITO - emissor do certificado bate com produto de inspecao SSL conhecido ($sig) - possivel MITM/proxy corporativo interceptando este endpoint"
+        }
+    }
+    foreach ($sig in $KNOWN_PUBLIC_CA_SIGNATURES) {
+        if ($issuerLower -match [regex]::Escape($sig)) {
+            return $null
+        }
+    }
+    return "ATENCAO - emissor do certificado nao bate com nenhuma CA publica grande conhecida ($Issuer) - verificar manualmente se nao e inspecao SSL"
+}
+
+# PTR reverso do IP - a maioria dos provedores de nuvem legitimos (AWS, GCP, Azure, etc)
+# tem PTR configurado; ausencia total de PTR e sinal fraco (nao prova nada sozinho, mas
+# soma evidencia) de IP suspeito/sequestro de DNS quando combinado com outros sinais
+function Get-ReverseDns {
+    param([string]$Ip)
+    if (-not $Ip) { return $null }
+    try {
+        return ([System.Net.Dns]::GetHostEntry($Ip)).HostName
+    } catch {
+        return $null
     }
 }
 
@@ -400,20 +464,39 @@ foreach ($ep in $ENDPOINTS) {
     $preferredIp = Get-PreferredIP -Ips $epResult.dns_ips
     $connectTarget = if ($preferredIp) { $preferredIp } else { $ep.host }
 
+    # PTR reverso - informativo, nao e gate de falha sozinho (ver funcao acima)
+    if ($preferredIp) { $epResult.reverse_dns = Get-ReverseDns -Ip $preferredIp }
+
+    # proxy efetivo PARA ESTE URL especifico (nao so a config estatica global) - ambiente
+    # corporativo real as vezes usa PAC script que decide por dominio, e a config estatica
+    # (netsh winhttp show proxy) pode nao refletir o que realmente e usado pra Trellix
+    try {
+        $effectiveProxyUri = [System.Net.WebRequest]::GetSystemWebProxy().GetProxy("https://$($ep.host)")
+        $epResult.effective_proxy = if ($effectiveProxyUri.Host -eq $ep.host) { "direto (sem proxy)" } else { $effectiveProxyUri.ToString() }
+    } catch {}
+
     $tcpConnected = $false
     $tcpRemote = $null
+    $tcpFailCategory = $null
     if ($epResult.dns_resolved) {
-        $probeClient, $probeErr = Connect-TcpWithTimeout -IpOrHost $connectTarget -Port $ep.port -TimeoutMs 5000
+        $probeClient, $probeErr, $probeCategory = Connect-TcpWithTimeout -IpOrHost $connectTarget -Port $ep.port -TimeoutMs 5000
         if ($probeClient) {
             $tcpConnected = $true
             $tcpRemote = $connectTarget
             $probeClient.Close()
         } elseif ($probeErr) {
             $epResult.tcp_error = $probeErr
+            $tcpFailCategory = $probeCategory
         }
     }
     $epResult.tcp_connected  = $tcpConnected
     $epResult.remote_address = "$tcpRemote"
+    if ($tcpFailCategory) {
+        # timeout = pacote sumiu no caminho sem resposta (bloqueio silencioso/blackhole);
+        # rst = alguem respondeu ativamente recusando; unreachable = sem rota - cada um
+        # aponta pra uma causa raiz diferente, nao da pra tratar os 3 como "nao conectou"
+        $epResult.tcp_fail_category = $tcpFailCategory
+    }
 
     $tlsOk = $false
     $tlsError = $null
@@ -432,7 +515,7 @@ foreach ($ep in $ENDPOINTS) {
         try {
             # mesmo IP preferido (IPv4 primeiro) + timeout explicito usado no teste TCP acima -
             # a identidade TLS (SNI) continua sendo o hostname/sni real, so o alvo de conexao muda
-            $tlsClient, $tlsConnErr = Connect-TcpWithTimeout -IpOrHost $connectTarget -Port $ep.port -TimeoutMs 8000
+            $tlsClient, $tlsConnErr, $null = Connect-TcpWithTimeout -IpOrHost $connectTarget -Port $ep.port -TimeoutMs 8000
             if (-not $tlsClient) { throw $tlsConnErr }
             $client = $tlsClient
             $sslStream = New-Object System.Net.Security.SslStream($client.GetStream(), $false, $validationCallback)
@@ -443,6 +526,7 @@ foreach ($ep in $ENDPOINTS) {
             $tlsOk = $true
             $epResult.tls_protocol     = $sslStream.SslProtocol.ToString()
             $epResult.tls_cert_subject = $sslStream.RemoteCertificate.Subject
+            $epResult.tls_cert_issuer  = $sslStream.RemoteCertificate.Issuer
             $sslStream.Close()
             $client.Close()
         } catch {
@@ -463,15 +547,36 @@ foreach ($ep in $ENDPOINTS) {
     # endpoints especificamente NAO e bloqueio de rede, e esperado por design (o
     # proprio agente valida esse certificado por pinning, nao via cadeia CA publica)
     $isPinnedPki = $ep.key -in @("dxl_broker", "dxl_broker_mqtt", "hx_agent_msg")
+    # categoria de falha TCP entra na mensagem - timeout (bloqueio silencioso), rst
+    # (recusa ativa) e unreachable (sem rota) sao causas bem diferentes, nao da pra
+    # misturar como "porta inacessivel" generico
+    $tcpFailMsg = switch ($tcpFailCategory) {
+        "timeout"     { "porta $($ep.port) sem resposta (timeout - bloqueio silencioso/blackhole, tipico de firewall dropando pacote sem avisar)" }
+        "rst"         { "porta $($ep.port) recusou conexao ativamente (RST - alguem respondeu dizendo nao, nao e silencio)" }
+        "unreachable" { "sem rota de rede pro destino (unreachable)" }
+        default       { "porta $($ep.port) inacessivel" }
+    }
     $epResult.status = if (-not $epResult.dns_resolved) { "REDE - DNS nao resolve" }
-        elseif (-not $epResult.tcp_connected) { "REDE - porta $($ep.port) inacessivel" }
+        elseif (-not $epResult.tcp_connected) { "REDE - $tcpFailMsg" }
         elseif (-not $tlsOk -and $isPinnedPki) { "OK (TLS nao validado por CA publica - esperado para este endpoint, que usa PKI propria da Trellix/FireEye; TCP conecta normalmente)" }
         elseif (-not $tlsOk) { "REDE - TLS falha: $tlsError" }
         else { "OK" }
 
-    # endpoint com falha -> captura de pacotes automatica (evidencia de onde trava: rede local vs Trellix)
+    # emissor do certificado nao bate com o esperado -> possivel MITM/SSL-inspection,
+    # mesmo com a cadeia validando (CA interna corporativa instalada como confiavel)
+    if ($tlsOk -and -not $isPinnedPki) {
+        $issuerWarning = Test-CertIssuerTrust -Issuer $epResult.tls_cert_issuer
+        if ($issuerWarning) { $epResult.mitm_warning = $issuerWarning }
+    }
+
+    # endpoint com falha -> captura de pacotes + traceroute automaticos (evidencia de
+    # onde trava: rede local, borda do provedor, ou nuvem Trellix)
     if (-not $epResult.status.StartsWith("OK")) {
         $epResult.packet_capture = Invoke-FailureCapture -TargetHost $connectTarget -TargetPort $ep.port -Label $ep.key -CaptureDir $OutDir
+        try {
+            $tr = Test-NetConnection -ComputerName $connectTarget -TraceRoute -Hops 20 -WarningAction SilentlyContinue
+            if ($tr.TraceRoute) { $epResult.traceroute = @($tr.TraceRoute) }
+        } catch {}
     }
 
     $result.endpoints[$ep.key] = $epResult
@@ -807,6 +912,10 @@ Write-Host "-- ENDPOINTS DE NUVEM --"
 foreach ($key in $result.endpoints.Keys) {
     $ep = $result.endpoints[$key]
     Write-Host "  $($ep.label) ($($ep.host)): DNS=$($ep.dns_resolved) TCP=$($ep.tcp_connected) TLS=$($ep.tls_handshake_ok)  =>  $($ep.status)"
+    if ($ep.reverse_dns) { Write-Host "    PTR reverso: $($ep.reverse_dns)" }
+    if ($ep.effective_proxy -and $ep.effective_proxy -ne "direto (sem proxy)") { Write-Host "    proxy efetivo pra este dominio: $($ep.effective_proxy)" }
+    if ($ep.mitm_warning) { Write-Host "    $($ep.mitm_warning)" -ForegroundColor Yellow }
+    if ($ep.traceroute) { Write-Host "    traceroute: $($ep.traceroute -join ' -> ')" }
     if ($ep.packet_capture) {
         if ($ep.packet_capture.captured) {
             Write-Host "    >> captura de pacotes salva: $($ep.packet_capture.pcapng_path) (abrir no Wireshark)"
