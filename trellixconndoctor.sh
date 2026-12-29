@@ -460,7 +460,7 @@ check_cert_issuer() {
     [ -n "$issuer_line" ] && echo "ATENCAO - emissor do certificado nao bate com nenhuma CA publica grande conhecida ($issuer_line) - verificar manualmente se nao e inspecao SSL"
 }
 
-declare -A EP_STATUS EP_DNS EP_TCP EP_TLS EP_CAPPATH EP_IPS
+declare -A EP_STATUS EP_DNS EP_TCP EP_TLS EP_CAPPATH EP_IPS EP_HOST
 
 for def in "${EP_DEFS[@]}"; do
     IFS='|' read -r key label host port sni <<< "$def"
@@ -534,6 +534,7 @@ for def in "${EP_DEFS[@]}"; do
     EP_TCP[$key]="$tcp_connected"
     EP_TLS[$key]="$tls_ok"
     EP_IPS[$key]="$dns_ips"
+    EP_HOST[$key]="$host"
 
     # emissor do certificado nao bate com o esperado -> possivel MITM/SSL-inspection,
     # mesmo com a cadeia validando (CA interna corporativa instalada como confiavel)
@@ -850,7 +851,7 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
     NUM_SAMPLES="${#SCHEDULE[@]}"
     echo "  Monitorando conexoes reais por ${CAPTURE_SECONDS}s (amostragem adaptativa: ${DENSE_INTERVAL}s nos primeiros ${DENSE_WINDOW_SECONDS}s, depois ${SAMPLE_INTERVAL}s - $NUM_SAMPLES amostras no total)..."
 
-    declare -A HIT_COUNT SAMPLE_COUNT DISTINCT_ENDPOINTS SYNSENT_COUNT
+    declare -A HIT_COUNT SAMPLE_COUNT DISTINCT_ENDPOINTS SYNSENT_COUNT CV_VALIDATED CV_WINDOW_SUFFICIENT CV_PRESENT
     for comp in agent_epo edr_hx dxl; do
         HIT_COUNT[$comp]=0
         SAMPLE_COUNT[$comp]=0
@@ -867,7 +868,40 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
     # ($all_known_ips ja foi calculado antes, pra linha de base - reaproveitado aqui)
     GLOBAL_SIGHTINGS=""
 
+    # RE-RESOLUCAO PERIODICA DE DNS: achado em campo real (pcap de verdade, no teste do
+    # Windows) que o Agente/ePO estava se comunicando perfeitamente, so que com um IP
+    # diferente do que a NOSSA resolucao de DNS (feita uma vez so, no inicio) retornou -
+    # esses endpoints ficam atras de balanceador de carga com VARIOS IPs em DNS
+    # round-robin, e o agente real faz sua PROPRIA resolucao de forma independente,
+    # podendo pegar um IP diferente do mesmo pool. Re-resolver repetidamente durante a
+    # janela acumula mais IPs do pool, tornando a comparacao robusta contra isso.
+    last_dns_refresh=$(date +%s)
+    dns_refresh_interval=5
+    refresh_known_ips() {
+        local comp epkeys_var ep h fresh
+        for h in $(printf '%s\n' "${EP_HOST[@]}" | sort -u); do
+            fresh=$(resolve_all_ips "$h")
+            [ -z "$fresh" ] && continue
+            for ep in "${!EP_HOST[@]}"; do
+                [ "${EP_HOST[$ep]}" = "$h" ] || continue
+                case "$ep" in
+                    ah|epo|cdn|cds) comp="agent_epo" ;;
+                    hx_agent_msg|hx|edr_api|edr_ui) comp="edr_hx" ;;
+                    dxl|dxl_mqtt) comp="dxl" ;;
+                    *) comp="" ;;
+                esac
+                [ -n "$comp" ] && COMP_KNOWN_IPS[$comp]="${COMP_KNOWN_IPS[$comp]},${fresh}"
+            done
+            all_known_ips="${all_known_ips},${fresh}"
+        done
+    }
+
     for (( i=0; i<NUM_SAMPLES; i++ )); do
+        now=$(date +%s)
+        if [ $(( now - last_dns_refresh )) -ge "$dns_refresh_interval" ]; then
+            last_dns_refresh=$now
+            refresh_known_ips
+        fi
         SS_OUT=$($SUDO_PREFIX ss -tnp 2>/dev/null)
 
         while IFS= read -r line; do
@@ -973,10 +1007,17 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
         return_path_suspect="false"
         [ "$synsent_count" -ge 2 ] 2>/dev/null && return_path_suspect="true"
 
+        # persiste pro resumo final (linguagem simples) depois do loop - as variaveis
+        # escalares acima ficam sobrescritas a cada iteracao, precisa de array por chave
+        CV_VALIDATED[$comp]="$validated"
+        CV_WINDOW_SUFFICIENT[$comp]="$window_sufficient"
+        CV_PRESENT[$comp]="true"
+
         [ "$first_cv" = "false" ] && COMM_VALIDATION_JSON="${COMM_VALIDATION_JSON},"
         first_cv="false"
 
         if [ -z "$pids" ]; then
+            CV_PRESENT[$comp]="false"
             printf "  [%-24s] N/A          - processo nao encontrado para validar conexoes\n" "$label"
             COMM_VALIDATION_JSON="${COMM_VALIDATION_JSON}
     \"$comp\": {\"validated\": false, \"reason\": \"processo nao encontrado\"}"
@@ -1088,3 +1129,54 @@ cat > "$OUTFILE" <<EOF
 }
 EOF
 echo "Resultado salvo em: $OUTFILE"
+
+# ---------- RESUMO FINAL (linguagem simples - pra quem so quer saber se esta OK) ----------
+# Tudo que foi coletado acima e tecnico e detalhado de proposito (prova auditavel). Esse
+# resumo sintetiza tudo isso numa leitura rapida: qualquer pessoa (suporte, operador, nao
+# so quem escreveu o script) consegue olhar isso e saber na hora se esta tudo bem ou nao,
+# sem precisar ler o relatorio inteiro.
+echo ""
+echo "=============================================="
+echo "   RESUMO (leia isto primeiro)"
+echo "=============================================="
+ANY_REAL_FAILURE="false"
+ANY_REAL_INCONCLUSIVE="false"
+for comp in agent_epo edr_hx dxl; do
+    case "$comp" in
+        agent_epo) label="Agente / ePO"; so_verdict="$AGENT_VERDICT"; expected="${COMP_EXPECTED_INTERVAL[agent_epo]:-3600}" ;;
+        edr_hx)    label="EDR / HX";     so_verdict="$HX_VERDICT";    expected="${COMP_EXPECTED_INTERVAL[edr_hx]:-300}" ;;
+        dxl)       label="DXL Client";   so_verdict="$DXL_VERDICT";   expected="${COMP_EXPECTED_INTERVAL[dxl]:-60}" ;;
+    esac
+    present="${CV_PRESENT[$comp]:-}"
+    validated="${CV_VALIDATED[$comp]:-}"
+    window_ok="${CV_WINDOW_SUFFICIENT[$comp]:-}"
+
+    if [ "$so_verdict" != "OK" ] && [ -n "$so_verdict" ]; then
+        printf "  [FALHA]        %-14s - problema no SISTEMA: %s\n" "$label" "$so_verdict"
+        ANY_REAL_FAILURE="true"
+    elif [ "$present" = "false" ]; then
+        printf "  [N/A]          %-14s - nao instalado nesta maquina\n" "$label"
+    elif [ "$validated" = "true" ]; then
+        printf "  [OK]           %-14s - comunicando normalmente com a nuvem Trellix (confirmado agora, nao so configuracao)\n" "$label"
+    elif [ "$present" = "true" ] && [ "$window_ok" = "true" ]; then
+        ANY_REAL_FAILURE="true"
+        printf "  [FALHA]        %-14s - SEM comunicacao real confirmada em %ss\n" "$label" "$CAPTURE_SECONDS"
+    elif [ "$present" = "true" ]; then
+        ANY_REAL_INCONCLUSIVE="true"
+        printf "  [INCOMPLETO]   %-14s - janela de teste curta demais, rode de novo com CAPTURE_SECONDS=%s\n" "$label" "$expected"
+    else
+        printf "  [?]            %-14s - nao avaliado (validacao de comunicacao desligada ou pulada)\n" "$label"
+    fi
+done
+echo ""
+if [ "$ANY_REAL_FAILURE" = "true" ]; then
+    echo "VEREDITO FINAL: PROBLEMA CONFIRMADO em um ou mais modulos acima. Isso NAO e suposicao -"
+    echo "e baseado em amostragem real de conexao, nao so teste de porta. Ver os detalhes tecnicos"
+    echo "no relatorio completo acima (pcap/traceroute anexados quando disponivel)."
+elif [ "$ANY_REAL_INCONCLUSIVE" = "true" ]; then
+    echo "VEREDITO FINAL: TESTE INCOMPLETO - um ou mais modulos precisam de janela maior antes de"
+    echo "dar veredito definitivo. Rode de novo com CAPTURE_SECONDS maior conforme sugerido acima."
+else
+    echo "VEREDITO FINAL: TUDO OK. Nenhuma acao necessaria."
+fi
+echo "=============================================="

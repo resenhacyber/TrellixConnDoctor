@@ -771,6 +771,11 @@ if ($ValidateComm) {
         $compKnownIps[$key] = $knownIps
     }
 
+    # mapa chave de endpoint -> hostname, usado pra re-resolver DNS periodicamente
+    # durante a amostragem (ver motivo logo abaixo, no loop de amostragem)
+    $epKeyToHost = @{}
+    foreach ($e in $ENDPOINTS) { $epKeyToHost[$e.key] = $e.host }
+
     # ---- captura de pacotes (bonus, SO EXIGE Administrador - sempre que possivel,
     # roda em paralelo com a amostragem abaixo pra nao dobrar o tempo de espera) ----
     $pcapJob = $null
@@ -954,8 +959,36 @@ if ($ValidateComm) {
     # ($allKnownIps ja foi calculado antes, pra linha de base - reaproveitado aqui)
     $globalSightings = @{}
 
+    # RE-RESOLUCAO PERIODICA DE DNS: achado em campo real (pcap de verdade) que o
+    # Agente/ePO estava se comunicando perfeitamente, so que com um IP diferente do
+    # que a NOSSA resolucao de DNS (feita uma vez so, no inicio) retornou - esses
+    # endpoints ficam atras de balanceador de carga com VARIOS IPs em DNS round-robin,
+    # e o agente real faz sua PROPRIA resolucao de forma independente, podendo pegar
+    # um IP diferente do mesmo pool. Re-resolver repetidamente durante a janela
+    # acumula mais IPs do pool, tornando a comparacao robusta contra isso.
+    $lastDnsRefresh = Get-Date
+    $dnsRefreshIntervalSec = 5
+
     for ($i = 0; $i -lt $numSamples; $i++) {
         $sampleTime = (Get-Date).ToUniversalTime().ToString("o")
+
+        if (((Get-Date) - $lastDnsRefresh).TotalSeconds -ge $dnsRefreshIntervalSec) {
+            $lastDnsRefresh = Get-Date
+            foreach ($hostToRefresh in ($epKeyToHost.Values | Select-Object -Unique)) {
+                try {
+                    $freshIps = @(Resolve-DnsName -Name $hostToRefresh -Type A -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress } | Select-Object -ExpandProperty IPAddress)
+                } catch { $freshIps = @() }
+                if ($freshIps) {
+                    foreach ($key in $compKnownIps.Keys) {
+                        $relatedKeys = @($componentEndpointMap2[$key] | Where-Object { $epKeyToHost[$_] -eq $hostToRefresh })
+                        if ($relatedKeys) {
+                            $compKnownIps[$key] = @($compKnownIps[$key] + $freshIps | Select-Object -Unique)
+                        }
+                    }
+                    $allKnownIps = @($allKnownIps + $freshIps | Select-Object -Unique)
+                }
+            }
+        }
 
         try {
             $allConns = Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -in @(443, 8883) -and $_.RemoteAddress -in $allKnownIps }
@@ -1280,3 +1313,53 @@ if ($ValidateComm) {
     }
     Write-Host "=============================================="
 }
+
+# ---------- RESUMO FINAL (linguagem simples - pra quem so quer saber se esta OK) ----------
+# Tudo que foi coletado acima e tecnico e detalhado de proposito (prova auditavel). Esse
+# resumo sintetiza tudo isso numa leitura rapida: qualquer pessoa (suporte, operador, nao
+# so quem escreveu o script) consegue olhar isso e saber na hora se esta tudo bem ou nao,
+# sem precisar ler o relatorio inteiro.
+Write-Host ""
+Write-Host "=============================================="
+Write-Host "   RESUMO (leia isto primeiro)"
+Write-Host "=============================================="
+$compLabels = [ordered]@{ agent_epo = "Agente / ePO"; edr_hx = "EDR / HX"; dxl = "DXL Client" }
+$anyRealFailure = $false
+$anyRealInconclusive = $false
+foreach ($key in $compLabels.Keys) {
+    $label = $compLabels[$key]
+    $soVerdict = $componentVerdicts[$key]
+    $cv = if ($result.comm_validation.Contains($key)) { $result.comm_validation[$key] } else { $null }
+
+    if ($soVerdict -ne "OK" -and $soVerdict -ne $null) {
+        Write-Host ("  [FALHA]        {0,-14} - problema no SISTEMA: {1}" -f $label, $soVerdict) -ForegroundColor Red
+        $anyRealFailure = $true
+    } elseif ($cv -and $cv.reason -eq "componente nao presente nesta maquina") {
+        Write-Host ("  [N/A]          {0,-14} - nao instalado nesta maquina" -f $label) -ForegroundColor DarkGray
+    } elseif ($cv -and $cv.validated) {
+        Write-Host ("  [OK]           {0,-14} - comunicando normalmente com a nuvem Trellix (confirmado agora, nao so configuracao)" -f $label) -ForegroundColor Green
+    } elseif ($cv -and $cv.window_sufficient -and -not $cv.validated) {
+        $anyRealFailure = $true
+        # pega a atribuicao do primeiro endpoint relacionado que estiver falhando, se tiver
+        $relatedEps = @($endpointMap[$key] | ForEach-Object { $result.endpoints[$_] } | Where-Object { $_ -and $_.attribution })
+        $attrNote = if ($relatedEps) { " - provavel causa: $($relatedEps[0].attribution)" } else { "" }
+        Write-Host ("  [FALHA]        {0,-14} - SEM comunicacao real confirmada em {1}s{2}" -f $label, $CaptureSeconds, $attrNote) -ForegroundColor Red
+    } elseif ($cv) {
+        $anyRealInconclusive = $true
+        Write-Host ("  [INCOMPLETO]   {0,-14} - janela de teste curta demais, rode de novo com -CaptureSeconds {1}" -f $label, $cv.expected_interval_sec) -ForegroundColor Yellow
+    } else {
+        Write-Host ("  [?]            {0,-14} - nao avaliado (SO ja marcado OK, validacao de comunicacao desligada ou pulada)" -f $label) -ForegroundColor DarkGray
+    }
+}
+Write-Host ""
+if ($anyRealFailure) {
+    Write-Host "VEREDITO FINAL: PROBLEMA CONFIRMADO em um ou mais modulos acima. Isso NAO e suposicao -" -ForegroundColor Red
+    Write-Host "e baseado em amostragem real de conexao, nao so teste de porta. Ver 'provavel causa' acima" -ForegroundColor Red
+    Write-Host "e os detalhes tecnicos no relatorio completo (pcap/traceroute anexados quando disponivel)." -ForegroundColor Red
+} elseif ($anyRealInconclusive) {
+    Write-Host "VEREDITO FINAL: TESTE INCOMPLETO - um ou mais modulos precisam de janela maior antes de" -ForegroundColor Yellow
+    Write-Host "dar veredito definitivo. Rode de novo com -CaptureSeconds maior conforme sugerido acima." -ForegroundColor Yellow
+} else {
+    Write-Host "VEREDITO FINAL: TUDO OK. Nenhuma acao necessaria." -ForegroundColor Green
+}
+Write-Host "=============================================="
