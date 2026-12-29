@@ -198,6 +198,18 @@ if [ "$INIT_SYSTEM" != "systemd" ]; then
     echo "  abaixo serao reportados so por processo/arquivo em disco, nunca por servico."
 fi
 
+# lista de pacotes instalados consultada UMA VEZ aqui (nao requisitada de novo mais pra
+# frente, mesmo padrao do Windows com Win32_Product) e reusada tanto no fallback de
+# presenca do DXL abaixo quanto na secao de identidade/saude mais adiante - evita
+# bater duas vezes no gerenciador de pacotes e, mais importante, evita o fallback do
+# DXL usar um regex mais estreito do que a lista que o operador ve no relatorio.
+INSTALLED_PKGS=""
+if command -v rpm >/dev/null 2>&1; then
+    INSTALLED_PKGS=$(rpm -qa 2>/dev/null | grep -iE 'mcafee|trellix|fireeye')
+elif command -v dpkg >/dev/null 2>&1; then
+    INSTALLED_PKGS=$(dpkg -l 2>/dev/null | grep -iE 'mcafee|trellix|fireeye' | awk '{print $2" "$3}')
+fi
+
 # ---------- 1. COMPONENTES LOCAIS ----------
 
 check_component() {
@@ -270,12 +282,15 @@ done
 [ -n "$DXL_FILE" ] && DXL_PROC="true"
 # fallback: gerenciador de pacotes como 3o sinal de presenca - achado em teste real que
 # o pacote "mfedx" (nome real do DXL no Linux, confirmado empiricamente) estava instalado
-# de verdade mas nem servico, nem processo, nem os caminhos de arquivo conhecidos bateram
-if [ "$DXL_PROC" != "true" ]; then
-    if command -v rpm >/dev/null 2>&1 && rpm -qa 2>/dev/null | grep -qiE '^mfedx|dxlclient|datachannel'; then
-        DXL_PROC="true"; DXL_FILE="(pacote instalado: $(rpm -qa 2>/dev/null | grep -iE '^mfedx|dxlclient|datachannel' | head -1))"
-    elif command -v dpkg >/dev/null 2>&1 && dpkg -l 2>/dev/null | grep -qiE 'mfedx|dxlclient|datachannel'; then
-        DXL_PROC="true"; DXL_FILE="(pacote instalado: $(dpkg -l 2>/dev/null | grep -iE 'mfedx|dxlclient|datachannel' | head -1 | awk '{print $2, $3}'))"
+# de verdade mas nem servico, nem processo, nem os caminhos de arquivo conhecidos bateram.
+# Regex alargado pra cobrir qualquer variante de nome com "dxl" ou "data exchange layer"
+# dentro de QUALQUER pacote mcafee/trellix/fireeye ja instalado (lista capturada 1x no
+# topo do script) - nao so os 3 nomes exatos conhecidos. Um pacote pode legitimamente
+# estar instalado com um nome que nenhuma lista fixa previu.
+if [ "$DXL_PROC" != "true" ] && [ -n "$INSTALLED_PKGS" ]; then
+    dxl_pkg_match=$(echo "$INSTALLED_PKGS" | grep -iE 'mfedx|dxlclient|datachannel|dxlbroker|dxl|data.?exchange.?layer' | head -1)
+    if [ -n "$dxl_pkg_match" ]; then
+        DXL_PROC="true"; DXL_FILE="(pacote instalado: $dxl_pkg_match)"
     fi
 fi
 echo "  DXL Client: servico=$DXL_FOUND ($DXL_NAME) status=$DXL_STATUS processo=$DXL_PROC arquivo=$DXL_FILE"
@@ -305,11 +320,11 @@ timeout 8 journalctl --since "48 hours ago" 2>/dev/null | grep -iE 'xagt|fireeye
 echo ""
 echo "-- IDENTIDADE E SAUDE DO AGENTE --"
 
-# versao instalada - primeira pergunta de qualquer time de suporte
-if command -v rpm >/dev/null 2>&1; then
-    rpm -qa 2>/dev/null | grep -iE 'mcafee|trellix|fireeye' | while read -r pkg; do echo "  pacote instalado: $pkg"; done
-elif command -v dpkg >/dev/null 2>&1; then
-    dpkg -l 2>/dev/null | grep -iE 'mcafee|trellix|fireeye' | awk '{print "  pacote instalado: "$2" "$3}'
+# versao instalada - primeira pergunta de qualquer time de suporte. Reusa $INSTALLED_PKGS
+# ja capturado no topo do script (mesmo dado usado no fallback do DXL) em vez de consultar
+# o gerenciador de pacotes de novo.
+if [ -n "$INSTALLED_PKGS" ]; then
+    echo "$INSTALLED_PKGS" | while read -r pkg; do echo "  pacote instalado: $pkg"; done
 fi
 
 # GUID do agente - formato de erro CONFIRMADO empiricamente (incidente MTE real,

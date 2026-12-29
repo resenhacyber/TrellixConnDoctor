@@ -339,7 +339,9 @@ try {
 # conhecido batia. Nao reconsultamos Win32_Product aqui (e lento) - reaproveita o
 # resultado que acabamos de coletar acima.
 if ($result.agent_identity.installed_products -and -not $result.components['dxl'].present) {
-    $dxlProduct = $result.agent_identity.installed_products | Where-Object { $_.name -match 'Data Exchange Layer' } | Select-Object -First 1
+    # regex alargado (mesmo ajuste aplicado no Linux): "Data Exchange Layer" sozinho
+    # perdia qualquer produto cujo nome de exibicao use so "DXL" (ex: "McAfee DXL Client").
+    $dxlProduct = $result.agent_identity.installed_products | Where-Object { $_.name -match 'Data Exchange Layer|DXL' } | Select-Object -First 1
     if ($dxlProduct) {
         $result.components['dxl'].present = $true
         $result.components['dxl'].file_found = "(produto instalado: $($dxlProduct.name) $($dxlProduct.version))"
