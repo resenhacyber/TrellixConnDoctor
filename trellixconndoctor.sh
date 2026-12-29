@@ -95,6 +95,21 @@ detect_tenant_code() {
     done
 }
 
+# achado em teste de campo real (pcap real no Linux): a regiao real do Agent Handler usado
+# pelo agente era "usw005", nao "usw001" (nosso default fixo) - sao pools de IP totalmente
+# diferentes, nao round-robin da mesma regiao. Sem isso, boa parte dos endpoints "gerais"
+# seria testada contra a regiao ERRADA pro tenant. Mesma tecnica de busca que o tenant code.
+REGION_PATTERN='(usw|eu|sgp|au|ind|ca)[0-9]{3}\.manage\.trellix\.com'
+detect_region() {
+    local root code
+    for root in /opt/fireeye /opt/Trellix /opt/trellix /opt/McAfee /opt/mcafee /etc/fireeye /etc/Trellix /etc/McAfee /var/log/fireeye /var/log/xagt /var/McAfee /var/Trellix /var/trellix; do
+        [ -d "$root" ] || continue
+        code=$(grep -rhoE "$REGION_PATTERN" "$root" 2>/dev/null | head -1)
+        code="${code%.manage.trellix.com}"
+        if [ -n "$code" ]; then echo "$code" | tr '[:upper:]' '[:lower:]'; return; fi
+    done
+}
+
 if [ $# -eq 0 ]; then
     TENANT_CODE="${TENANT_CODE:-$(detect_tenant_code)}"
     if [ -n "$TENANT_CODE" ]; then
@@ -109,7 +124,16 @@ if [ $# -eq 0 ]; then
         HX_AGENT_HOST=""
     fi
     HX_PORT=443
-    EPO_REGION="usw001"
+    # respeita EPO_REGION se ja vier setado via env var (igual TENANT_CODE); senao
+    # detecta automaticamente; senao cai no default usw001
+    if [ -z "$EPO_REGION" ]; then
+        EPO_REGION=$(detect_region)
+        if [ -n "$EPO_REGION" ]; then
+            echo "Regiao detectada: $EPO_REGION (via config local)"
+        else
+            EPO_REGION="usw001"
+        fi
+    fi
     SOC_REGION=""
 else
     HX_HOST="${1:-}"
@@ -149,6 +173,31 @@ echo "=== trellixconndoctor.sh ==="
 echo "HOST: $(hostname)"
 echo "=============================================="
 
+# ---------- 0c. DETECCAO DE SISTEMA OPERACIONAL ----------
+# Nome/versao de distro influencia direto como os 3 componentes rodam (unit systemd
+# vs SysV, nomes de pacote rpm vs deb) - sem isso o operador nao sabe se um "servico
+# nao encontrado" e porque o agente nao esta instalado, ou porque essa distro usa um
+# nome/mecanismo diferente do esperado.
+OS_NAME="desconhecido"; OS_VERSION=""
+if [ -f /etc/os-release ]; then
+    OS_NAME=$(. /etc/os-release && echo "$NAME")
+    OS_VERSION=$(. /etc/os-release && echo "$VERSION")
+fi
+KERNEL_VERSION=$(uname -r)
+INIT_SYSTEM="nao-systemd"
+if command -v systemctl >/dev/null 2>&1 && systemctl --version >/dev/null 2>&1; then
+    INIT_SYSTEM="systemd"
+fi
+echo ""
+echo "-- SISTEMA OPERACIONAL --"
+echo "  distro: $OS_NAME $OS_VERSION"
+echo "  kernel: $KERNEL_VERSION"
+echo "  init: $INIT_SYSTEM"
+if [ "$INIT_SYSTEM" != "systemd" ]; then
+    echo "  AVISO: deteccao de servico (systemctl) nao funciona sem systemd - componentes locais"
+    echo "  abaixo serao reportados so por processo/arquivo em disco, nunca por servico."
+fi
+
 # ---------- 1. COMPONENTES LOCAIS ----------
 
 check_component() {
@@ -169,6 +218,10 @@ check_component() {
 echo ""
 echo "-- COMPONENTES LOCAIS --"
 
+# nomes de servico/processo abaixo confirmados via documentacao oficial Trellix
+# (docs.trellix.com/support.trellix.com): unit systemd real = mcafee.ma.service,
+# processo real = macmnsvc. "cma"/"masvc" mantidos como fallback de versao antiga,
+# nao confirmados em toda release.
 AGENT_RESULT=$(check_component "Agente/ePO" mcafee.ma macmnsvc cma masvc)
 AGENT_FOUND=$(echo "$AGENT_RESULT" | cut -d'|' -f1)
 AGENT_STATUS=$(echo "$AGENT_RESULT" | cut -d'|' -f2)
@@ -178,27 +231,40 @@ for p in macmnsvc cma masvc; do
     pgrep -x "$p" >/dev/null 2>&1 && { AGENT_PROC="true"; break; }
 done
 echo "  Agente/ePO: servico=$AGENT_FOUND ($AGENT_NAME) status=$AGENT_STATUS processo=$AGENT_PROC"
+echo "    (arquitetura: unit systemd mcafee.ma.service, processo macmnsvc - confirmado via doc oficial Trellix)"
 
-HX_RESULT=$(check_component "EDR/HX" mvedr mfemvedr xagt fe_xagt trellix-agent)
+# "xagt" confirmado via doc oficial (unit systemd xagt.service, binario /opt/fireeye/bin/xagt
+# -M DAEMON). Demais nomes mantidos como fallback de nomenclatura antiga/renomeada, nao
+# confirmados.
+HX_RESULT=$(check_component "EDR/HX" xagt mvedr mfemvedr fe_xagt trellix-agent)
 HX_FOUND=$(echo "$HX_RESULT" | cut -d'|' -f1)
 HX_STATUS=$(echo "$HX_RESULT" | cut -d'|' -f2)
 HX_NAME=$(echo "$HX_RESULT" | cut -d'|' -f3)
 HX_PROC="false"
-for p in xclient xclientppl mvedr mfemvedr xagt; do
+for p in xagt xclient xclientppl mvedr mfemvedr; do
     pgrep -x "$p" >/dev/null 2>&1 && { HX_PROC="true"; break; }
 done
 echo "  EDR/HX (XClient): servico=$HX_FOUND ($HX_NAME) status=$HX_STATUS processo=$HX_PROC"
+echo "    (arquitetura: unit systemd xagt.service, binario /opt/fireeye/bin/xagt -M DAEMON - confirmado via doc oficial Trellix)"
 
-DXL_RESULT=$(check_component "DXL" dxlclient McAfeeDXLClient TrellixDXLClient)
+# DXL no Linux tem DUAS arquiteturas possiveis, confirmadas via doc oficial:
+#  1) papel de BROKER (minoria das maquinas, tipico so em servidor dedicado/ePO) - tem
+#     servico systemd proprio real "dxlbroker", logs em /var/McAfee/dxlbroker/logs/.
+#  2) papel de CLIENT (maioria dos endpoints comuns) - SEM servico/processo proprio,
+#     roda como plugin carregado dentro do proprio processo do Agente (mesmo padrao
+#     confirmado no Windows: dxlserviceplugin.dll dentro do mfemms). Nesse caso o
+#     unico sinal possivel e arquivo em disco ou pacote instalado.
+DXL_RESULT=$(check_component "DXL" dxlbroker dxlclient McAfeeDXLClient TrellixDXLClient)
 DXL_FOUND=$(echo "$DXL_RESULT" | cut -d'|' -f1)
 DXL_STATUS=$(echo "$DXL_RESULT" | cut -d'|' -f2)
 DXL_NAME=$(echo "$DXL_RESULT" | cut -d'|' -f3)
+DXL_ROLE="client (plugin dentro do processo do Agente, sem servico proprio)"
 DXL_PROC="false"; pgrep -x dxlclient >/dev/null 2>&1 && DXL_PROC="true"
-# DXL pode ser um plugin carregado dentro de outro processo (igual no Windows,
-# dxlserviceplugin.dll dentro do mfemms), sem processo/servico proprio - arquivo
-# instalado em disco e evidencia valida de presenca.
+if [ "$DXL_FOUND" = "true" ] && [ "$DXL_NAME" = "dxlbroker" ]; then
+    DXL_ROLE="broker (servico systemd dedicado dxlbroker - maquina atua como broker DXL, nao so client)"
+fi
 DXL_FILE=""
-for f in /opt/McAfee/dxlbroker /opt/McAfee/Data_Exchange_Layer /opt/Trellix/dxl /opt/Trellix/Data_Exchange_Layer /opt/mcafee/dxlbroker /opt/mcafee/Data_Exchange_Layer /var/McAfee/agent/dxl /var/Trellix/agent/dxl; do
+for f in /var/McAfee/dxlbroker /opt/McAfee/dxlbroker /opt/McAfee/Data_Exchange_Layer /opt/Trellix/dxl /opt/Trellix/Data_Exchange_Layer /opt/mcafee/dxlbroker /opt/mcafee/Data_Exchange_Layer /var/McAfee/agent/dxl /var/Trellix/agent/dxl /var/McAfee/dxl; do
     if [ -d "$f" ]; then DXL_FILE="$f"; break; fi
 done
 [ -n "$DXL_FILE" ] && DXL_PROC="true"
@@ -213,6 +279,7 @@ if [ "$DXL_PROC" != "true" ]; then
     fi
 fi
 echo "  DXL Client: servico=$DXL_FOUND ($DXL_NAME) status=$DXL_STATUS processo=$DXL_PROC arquivo=$DXL_FILE"
+echo "    (arquitetura: $DXL_ROLE)"
 
 # disco cheio trava qualquer agente silenciosamente - checagem unica
 DISK_FREE_PCT=$(df -P / | awk 'NR==2 {gsub("%","",$5); print 100-$5}')
@@ -758,12 +825,20 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
     COMP_PIDS[edr_hx]="$HX_PIDS"
     COMP_PIDS[dxl]="$DXL_PIDS"
 
-    COMP_KNOWN_IPS[agent_epo]="${EP_IPS[ah]},${EP_IPS[epo]},${EP_IPS[cdn]},${EP_IPS[cds]}"
-    COMP_KNOWN_IPS[edr_hx]="${EP_IPS[hx_agent_msg]},${EP_IPS[hx]},${EP_IPS[edr_api]},${EP_IPS[edr_ui]}"
-    COMP_KNOWN_IPS[dxl]="${EP_IPS[dxl]},${EP_IPS[dxl_mqtt]}"
-
     all_known_ips=""
     for k in "${!EP_IPS[@]}"; do all_known_ips="${all_known_ips},${EP_IPS[$k]}"; done
+
+    # usa o pool COMPLETO de IPs conhecidos pra todos os componentes, nao so o subconjunto
+    # "oficial" de cada um - achado em teste real (Windows E Linux, confirmado 2x
+    # independente, com SNI real no pcap) que o processo do Agente/ePO legitimamente
+    # conecta em IPs que resolvem pra OUTRO endpoint nominal (ex: api.soc.trellix.com,
+    # que a gente mapeava so pro EDR/HX) - a infraestrutura da Trellix compartilha pool
+    # de IP entre "endpoints" nominalmente diferentes. Isso e seguro porque o PID ja
+    # garante que o processo certo foi identificado - so o IP aceito ficava restrito
+    # demais antes, dando falso-negativo.
+    COMP_KNOWN_IPS[agent_epo]="$all_known_ips"
+    COMP_KNOWN_IPS[edr_hx]="$all_known_ips"
+    COMP_KNOWN_IPS[dxl]="$all_known_ips"
 
     # ---- captura de pacotes (bonus, SO EXIGE root/sudo - sempre que possivel, roda em
     # paralelo com a amostragem abaixo pra nao dobrar o tempo de espera) - mesmo recurso
@@ -1171,10 +1246,11 @@ cat > "$OUTFILE" <<EOF
   "hx_host": "$HX_HOST",
   "epo_region": "$EPO_REGION",
   "soc_region": "$SOC_REGION",
+  "os_info": {"name": "$OS_NAME", "version": "$OS_VERSION", "kernel": "$KERNEL_VERSION", "init_system": "$INIT_SYSTEM"},
   "components": {
-    "agent_epo": {"service_found": $AGENT_FOUND, "service_name": "$AGENT_NAME", "service_status": "$AGENT_STATUS", "process_running": $AGENT_PROC, "verdict": "$AGENT_VERDICT"},
-    "edr_hx":    {"service_found": $HX_FOUND, "service_name": "$HX_NAME", "service_status": "$HX_STATUS", "process_running": $HX_PROC, "verdict": "$HX_VERDICT"},
-    "dxl":       {"service_found": $DXL_FOUND, "service_name": "$DXL_NAME", "service_status": "$DXL_STATUS", "process_running": $DXL_PROC, "verdict": "$DXL_VERDICT"}
+    "agent_epo": {"service_found": $AGENT_FOUND, "service_name": "$AGENT_NAME", "service_status": "$AGENT_STATUS", "process_running": $AGENT_PROC, "verdict": "$AGENT_VERDICT", "architecture": "unit systemd mcafee.ma.service, processo macmnsvc"},
+    "edr_hx":    {"service_found": $HX_FOUND, "service_name": "$HX_NAME", "service_status": "$HX_STATUS", "process_running": $HX_PROC, "verdict": "$HX_VERDICT", "architecture": "unit systemd xagt.service, binario /opt/fireeye/bin/xagt -M DAEMON"},
+    "dxl":       {"service_found": $DXL_FOUND, "service_name": "$DXL_NAME", "service_status": "$DXL_STATUS", "process_running": $DXL_PROC, "verdict": "$DXL_VERDICT", "architecture": "$DXL_ROLE"}
   },
   "endpoints": {${ENDPOINTS_JSON}
   },

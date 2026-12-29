@@ -169,6 +169,40 @@ if ($TenantCode) {
     $HXAgentHost = $null
 }
 
+# ---------- 0b. DETECCAO AUTOMATICA DE REGIAO ----------
+# Achado em teste de campo real (pcap real no Linux): a regiao real do Agent Handler
+# usado pelo agente era "usw005", nao "usw001" (nosso default fixo) - sao pools de IP
+# totalmente diferentes, nao round-robin da mesma regiao. Sem isso, boa parte dos
+# endpoints "gerais" seria testada contra a regiao ERRADA pro tenant. So detecta se o
+# operador nao passou -Region explicitamente (PSBoundParameters distingue isso do
+# valor padrao do parametro).
+if (-not $PSBoundParameters.ContainsKey('Region')) {
+    $REGION_PATTERN = '(usw|eu|sgp|au|ind|ca)[0-9]{3}\.manage\.trellix\.com'
+    $regionSearchRoots = @(
+        "C:\Program Files\FireEye", "C:\Program Files (x86)\FireEye",
+        "C:\Program Files\Trellix", "C:\Program Files (x86)\Trellix",
+        "C:\Program Files\McAfee", "C:\Program Files (x86)\McAfee",
+        "C:\ProgramData\FireEye", "C:\ProgramData\Trellix", "C:\ProgramData\McAfee"
+    ) | Where-Object { Test-Path $_ }
+    $regionFound = $false
+    foreach ($root in $regionSearchRoots) {
+        $files = Get-ChildItem -Path $root -Recurse -File -ErrorAction SilentlyContinue -Include *.conf,*.cfg,*.xml,*.yaml,*.yml,*.ini,*.json,*.log,*.txt |
+            Select-Object -First 500
+        foreach ($f in $files) {
+            $content = Get-Content -Path $f.FullName -Raw -ErrorAction SilentlyContinue
+            if (-not $content) { continue }
+            $m = [regex]::Match($content, $REGION_PATTERN, 'IgnoreCase')
+            if ($m.Success) {
+                $Region = ($m.Value -replace '\.manage\.trellix\.com$', '').ToLower()
+                Write-Host "Regiao detectada: $Region (via config local: $($f.FullName))"
+                $regionFound = $true
+                break
+            }
+        }
+        if ($regionFound) { break }
+    }
+}
+
 # Direct2Cloud usa nomenclatura AWS separada da dos demais componentes (so 3 regioes)
 $D2CRegionMap = @{ usw = "us-west-2"; eu = "eu-central-1"; sgp = "ap-southeast-1" }
 $regionPrefix = ($Region -replace '\d+$', '')
@@ -188,11 +222,23 @@ try {
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 }
 
+# ---------- DETECCAO DE SISTEMA OPERACIONAL ----------
+# Versao/build do Windows influencia direto como os 3 componentes rodam (nome de
+# servico, disponibilidade do pktmon) - sem isso o operador nao sabe se um servico
+# "nao encontrado" e porque o agente nao esta instalado, ou porque essa versao usa
+# nomenclatura diferente da esperada.
+$osInfo = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+$script:OsCaption = if ($osInfo) { $osInfo.Caption } else { "desconhecido" }
+$script:OsVersion = if ($osInfo) { $osInfo.Version } else { "" }
+$script:OsBuild   = if ($osInfo) { $osInfo.BuildNumber } else { "" }
+$script:PsVersion = $PSVersionTable.PSVersion.ToString()
+
 $result = [ordered]@{
     hostname      = $env:COMPUTERNAME
     timestamp_utc = (Get-Date).ToUniversalTime().ToString("o")
     tenant_code   = $TenantCode
     hx_host       = $HXHost
+    os_info       = [ordered]@{ caption = $script:OsCaption; version = $script:OsVersion; build = $script:OsBuild; powershell_version = $script:PsVersion }
     components    = [ordered]@{}
     endpoints     = [ordered]@{}
     verdict       = ""
@@ -764,6 +810,14 @@ if ($ValidateComm) {
     # resolve PIDs + IPs conhecidos de cada componente presente (uma vez, antes da amostragem)
     $compPids = @{}
     $compKnownIps = @{}
+    # pool COMPLETO de IPs conhecidos (todos os endpoints, nao so o subconjunto "oficial"
+    # de cada componente) - achado em teste real (Windows E Linux, confirmado 2x
+    # independente, com SNI real no pcap) que o processo do Agente/ePO legitimamente
+    # conecta em IPs que resolvem pra OUTRO endpoint nominal (ex: api.soc.trellix.com,
+    # que a gente mapeava so pro EDR/HX) - a infraestrutura da Trellix compartilha pool
+    # de IP entre "endpoints" nominalmente diferentes. Seguro porque o PID ja garante
+    # que o processo certo foi identificado - so o IP aceito ficava restrito demais antes.
+    $allKnownIps = @($result.endpoints.Values | ForEach-Object { $_.dns_ips } | Where-Object { $_ } | Select-Object -Unique)
     foreach ($key in $result.components.Keys) {
         $comp = $result.components[$key]
         if (-not $comp.present) {
@@ -782,12 +836,7 @@ if ($ValidateComm) {
             continue
         }
         $compPids[$key] = $pids
-        $knownIps = @()
-        foreach ($epKey in $componentEndpointMap2[$key]) {
-            $epEntry = $result.endpoints[$epKey]
-            if ($epEntry -and $epEntry.dns_ips) { $knownIps += $epEntry.dns_ips }
-        }
-        $compKnownIps[$key] = $knownIps
+        $compKnownIps[$key] = $allKnownIps
     }
 
     # mapa chave de endpoint -> hostname, usado pra re-resolver DNS periodicamente
@@ -822,7 +871,7 @@ if ($ValidateComm) {
     # causada pelo comando, ou pode ja existir de algum ciclo anterior. Registrar o
     # estado ANTES prova com clareza o que mudou DEPOIS - "nao tinha nada, disparei
     # o comando, apareceu" e muito mais forte que so "apareceu".
-    $allKnownIps = @($result.endpoints.Values | ForEach-Object { $_.dns_ips } | Where-Object { $_ } | Select-Object -Unique)
+    # ($allKnownIps ja foi calculado antes, no bloco de resolucao de PIDs/IPs)
     $baselineTime = (Get-Date).ToUniversalTime().ToString("o")
     $baselineConns = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -in @(443, 8883) -and $_.RemoteAddress -in $allKnownIps })
     $result.agent_force_checkin_baseline = [ordered]@{
@@ -1210,11 +1259,24 @@ Write-Host "=============================================="
 Write-Host "HOST: $($result.hostname)"
 Write-Host "=============================================="
 Write-Host ""
+Write-Host "-- SISTEMA OPERACIONAL --"
+Write-Host "  SO: $($result.os_info.caption) (build $($result.os_info.build))"
+Write-Host "  PowerShell: $($result.os_info.powershell_version)"
+Write-Host ""
 Write-Host "-- COMPONENTES LOCAIS --"
+# nomes de servico reais confirmados: McAfeeFramework (Agente), mfemms (McAfee Service
+# Controller - host de plugin para EDR/DXL). "arquitetura" abaixo explicita isso pra quem
+# le o relatorio sem precisar adivinhar porque um componente aparece sem servico proprio.
+$compArchitecture = [ordered]@{
+    agent_epo = "servico Windows McAfeeFramework, processo macmnsvc"
+    edr_hx    = "sem servico proprio no Service Manager - processo (xclient/xagt) lancado pelo mfemms (McAfee Service Controller)"
+    dxl       = "sem servico/processo proprio - plugin DLL carregado dentro do mfemms (McAfee Service Controller)"
+}
 foreach ($key in $result.components.Keys) {
     $comp = $result.components[$key]
     $v = $componentVerdicts[$key]
     Write-Host "  $($comp.label): servico=$($comp.service_found) status=$($comp.service_status) processo=$($comp.process_running)($($comp.process_name)) arquivo=$($comp.file_found)  =>  $v"
+    if ($compArchitecture.Contains($key)) { Write-Host "    (arquitetura: $($compArchitecture[$key]))" }
 }
 Write-Host ""
 Write-Host "-- IDENTIDADE E SAUDE DO AGENTE --"
