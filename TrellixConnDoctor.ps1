@@ -431,7 +431,12 @@ function Invoke-FailureCapture {
     try {
         pktmon filter remove 2>&1 | Out-Null
         pktmon filter add -p $TargetPort 2>&1 | Out-Null
-        pktmon start --capture --pkt-size 256 -f $etl 2>&1 | Out-Null
+        # --pkt-size 0 = pacote completo sempre (doc oficial do pktmon). Achado em pcap
+        # real (Leite): com o valor anterior (256), o ClientHello TLS pros IPs do pool
+        # compartilhado vinha cortado antes da extensao SNI (pacote real de 1621 bytes,
+        # so 256 capturados) - justamente a prova que mais importa pra esse projeto.
+        # tcpdump no Linux ja captura completo por padrao; isso alinha os dois lados.
+        pktmon start --capture --pkt-size 0 -f $etl 2>&1 | Out-Null
         Start-Sleep -Milliseconds 500
         # gera trafego real durante a janela de captura (reproduz a falha)
         1..3 | ForEach-Object {
@@ -857,7 +862,8 @@ if ($ValidateComm) {
             pktmon filter remove 2>&1 | Out-Null
             pktmon filter add -p 443 2>&1 | Out-Null
             pktmon filter add -p 8883 2>&1 | Out-Null
-            pktmon start --capture --pkt-size 256 -f $etl 2>&1 | Out-Null
+            # --pkt-size 0 = pacote completo - ver justificativa em Invoke-FailureCapture
+            pktmon start --capture --pkt-size 0 -f $etl 2>&1 | Out-Null
             Write-Host "  (admin detectado - captura de pacotes rodando em paralelo com a amostragem)"
         } catch {
             $result.comm_validation_pcap_error = $_.Exception.Message
