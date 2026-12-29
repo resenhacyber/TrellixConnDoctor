@@ -105,6 +105,12 @@ if ($SkipValidateComm) { $ValidateComm = $false }
 # completo e sem ambiguidade em todo teste, exigimos Administrador - sem isso o script
 # para aqui com instrucao clara, em vez de rodar parcial e confundir o operador.
 $script:IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# SO consulta AAAA se a maquina realmente tiver rota IPv6 padrao utilizavel - achado em
+# teste real no Linux (servidor sem rota IPv6 nenhuma) que cada consulta AAAA demorava
+# perto do teto do timeout antes de desistir, e com 15 endpoints x 2 consultas isso
+# sozinho explicava ~60s de atraso. Mesma defesa aplicada aqui preventivamente.
+$script:HasIPv6 = [bool](Get-NetRoute -DestinationPrefix "::/0" -ErrorAction SilentlyContinue)
 if (-not $script:IsAdmin) {
     Write-Host "ERRO: este script precisa rodar como Administrador para garantir resultado completo (captura de pacotes via pktmon)." -ForegroundColor Red
     Write-Host "Abra o PowerShell como Administrador e rode de novo." -ForegroundColor Red
@@ -545,7 +551,7 @@ foreach ($ep in $ENDPOINTS) {
         # mesmo sem rota de verdade. Mesmo sem confirmar esse bug especifico no Windows,
         # consultar os dois tipos de propósito e defesa barata contra o mesmo tipo de risco.
         $dnsA    = Resolve-DnsName -Name $ep.host -Type A -ErrorAction SilentlyContinue
-        $dnsAAAA = Resolve-DnsName -Name $ep.host -Type AAAA -ErrorAction SilentlyContinue
+        $dnsAAAA = if ($script:HasIPv6) { Resolve-DnsName -Name $ep.host -Type AAAA -ErrorAction SilentlyContinue } else { $null }
         $dns = @($dnsA) + @($dnsAAAA)
         if (-not $dns -or ($dns | Where-Object { $_.IPAddress }).Count -eq 0) {
             $dns = Resolve-DnsName -Name $ep.host -ErrorAction Stop
@@ -980,14 +986,18 @@ if ($ValidateComm) {
     # um IP diferente do mesmo pool. Re-resolver repetidamente durante a janela
     # acumula mais IPs do pool, tornando a comparacao robusta contra isso.
     $lastDnsRefresh = Get-Date
-    $dnsRefreshIntervalSec = 5
+    $dnsRefreshIntervalSec = 15
+    # so os hosts REALMENTE usados pelos 3 componentes monitorados (nao os 15 endpoints
+    # todos) - reduz a carga de DNS repetida e o risco de atraso
+    $relevantEpKeys = @($componentEndpointMap2.Values | ForEach-Object { $_ } | Select-Object -Unique)
+    $relevantHosts = @($relevantEpKeys | ForEach-Object { $epKeyToHost[$_] } | Where-Object { $_ } | Select-Object -Unique)
 
     for ($i = 0; $i -lt $numSamples; $i++) {
         $sampleTime = (Get-Date).ToUniversalTime().ToString("o")
 
         if (((Get-Date) - $lastDnsRefresh).TotalSeconds -ge $dnsRefreshIntervalSec) {
             $lastDnsRefresh = Get-Date
-            foreach ($hostToRefresh in ($epKeyToHost.Values | Select-Object -Unique)) {
+            foreach ($hostToRefresh in $relevantHosts) {
                 try {
                     $freshIps = @(Resolve-DnsName -Name $hostToRefresh -Type A -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress } | Select-Object -ExpandProperty IPAddress)
                 } catch { $freshIps = @() }

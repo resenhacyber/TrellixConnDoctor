@@ -225,7 +225,10 @@ echo "[SO] sincronizacao de horario:"
 timedatectl status 2>/dev/null | grep -iE 'synchronized|ntp'
 
 echo "[SO] erros recentes (journalctl, 48h, qualquer componente Trellix/McAfee):"
-journalctl --since "48 hours ago" 2>/dev/null | grep -iE 'xagt|fireeye|trellix|mcafee|macmnsvc|dxlclient' | grep -iE 'error|fail|denied' | tail -10
+# timeout explicito - achado em teste real num servidor com journal grande/ocupado que
+# "journalctl --since" sem filtro de unidade/prioridade pode demorar 15s+ so pra escanear,
+# sem nenhum aviso. Timeout aceita resultado parcial em vez de travar o script inteiro.
+timeout 8 journalctl --since "48 hours ago" 2>/dev/null | grep -iE 'xagt|fireeye|trellix|mcafee|macmnsvc|dxlclient' | grep -iE 'error|fail|denied' | tail -10
 
 # ---------- 1c. IDENTIDADE E SAUDE DO PROPRIO AGENTE (nao so rede) ----------
 # Achado real num incidente de campo (MTE, host vplzbx01): rede 100% saudavel, mas o
@@ -244,7 +247,9 @@ fi
 
 # GUID do agente - formato de erro CONFIRMADO empiricamente (incidente MTE real,
 # log syslog visto ao vivo): "ERROR agent_info_client [pid] Agent GUID is N/A"
-guid_check=$(journalctl --since "7 days ago" 2>/dev/null | grep -i "agent_info_client\|Agent GUID" | tail -5)
+# timeout explicito - mesmo motivo da checagem de erros acima (journal grande/ocupado
+# pode levar 15s+ sem nenhum aviso); aceita resultado parcial em vez de travar
+guid_check=$(timeout 8 journalctl --since "7 days ago" 2>/dev/null | grep -i "agent_info_client\|Agent GUID" | tail -5)
 if [ -n "$guid_check" ]; then
     if echo "$guid_check" | grep -qiE "GUID is N/A|GUID.*null|GUID.*empty"; then
         echo "  ALERTA: GUID do agente aparece como N/A/vazio no log recente - agente pode estar"
@@ -389,8 +394,23 @@ fi
 # "configurado" na interface, mesmo sem rota de verdade pra ele). "getent ahostsv4"/
 # "ahostsv6" forcam a familia explicitamente, sem essa ambiguidade - sempre usar os dois
 # juntos em vez de confiar no "hosts" generico.
+#
+# SO consulta AAAA se a maquina realmente tiver rota IPv6 utilizavel - achado em teste
+# real (servidor sem rota IPv6 nenhuma) que cada consulta AAAA demorava perto do teto do
+# timeout antes de desistir, e com 15 endpoints x 2 consultas isso sozinho explicava ~60s
+# de atraso. Checagem e barata (ms) e feita uma unica vez no inicio do script.
+HAS_IPV6="false"
+if ip -6 route show default 2>/dev/null | grep -q .; then HAS_IPV6="true"; fi
+
 resolve_all_ips() {
-    { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}'; getent ahostsv6 "$1" 2>/dev/null | awk '{print $1}'; } | sort -u | tr '\n' ',' | sed 's/,$//'
+    # timeout explicito - sem isso, uma consulta DNS que trava (comum em AAAA quando a
+    # rede/resolvedor hesita) prende o script inteiro sem aviso. Achado em teste real:
+    # a re-resolucao periodica (a cada 5s, varias vezes) multiplicava o risco de travar.
+    if [ "$HAS_IPV6" = "true" ]; then
+        { timeout 1.5 getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}'; timeout 1.5 getent ahostsv6 "$1" 2>/dev/null | awk '{print $1}'; } | sort -u | tr '\n' ',' | sed 's/,$//'
+    else
+        timeout 1.5 getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ',' | sed 's/,$//'
+    fi
 }
 
 # IPv6 "ligado mas sem rota de verdade" (comum atras de firewall corporativo que derruba
@@ -888,14 +908,21 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
     # podendo pegar um IP diferente do mesmo pool. Re-resolver repetidamente durante a
     # janela acumula mais IPs do pool, tornando a comparacao robusta contra isso.
     last_dns_refresh=$(date +%s)
-    dns_refresh_interval=5
+    dns_refresh_interval=15
     refresh_known_ips() {
         local comp epkeys_var ep h fresh
-        for h in $(printf '%s\n' "${EP_HOST[@]}" | sort -u); do
+        # so os hosts REALMENTE usados pelos 3 componentes monitorados (nao os 15
+        # endpoints todos) - reduz a carga de DNS repetida e o risco de atraso/travamento
+        local relevant_ep_keys=(ah epo cdn cds hx_agent_msg hx edr_api edr_ui dxl dxl_mqtt)
+        local relevant_hosts=""
+        for ep in "${relevant_ep_keys[@]}"; do
+            [ -n "${EP_HOST[$ep]:-}" ] && relevant_hosts="${relevant_hosts}${EP_HOST[$ep]}"$'\n'
+        done
+        for h in $(printf '%s' "$relevant_hosts" | sort -u); do
             fresh=$(resolve_all_ips "$h")
             [ -z "$fresh" ] && continue
-            for ep in "${!EP_HOST[@]}"; do
-                [ "${EP_HOST[$ep]}" = "$h" ] || continue
+            for ep in "${relevant_ep_keys[@]}"; do
+                [ "${EP_HOST[$ep]:-}" = "$h" ] || continue
                 case "$ep" in
                     ah|epo|cdn|cds) comp="agent_epo" ;;
                     hx_agent_msg|hx|edr_api|edr_ui) comp="edr_hx" ;;
@@ -916,66 +943,65 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
         fi
         SS_OUT=$($SUDO_PREFIX ss -tnp 2>/dev/null)
 
-        while IFS= read -r line; do
-            [ -z "$line" ] && continue
-            state=$(echo "$line" | awk '{print $1}')
-            remote=$(echo "$line" | awk '{print $5}')
-            [ -z "$remote" ] && continue
-            case "$remote" in
-                *:443|*:8883) : ;;
-                *) continue ;;
-            esac
-            IFS=',' read -ra all_ip_list <<< "$all_known_ips"
-            for ip in "${all_ip_list[@]}"; do
-                [ -z "$ip" ] && continue
-                if echo "$remote" | grep -qF "$ip"; then
-                    pidinfo=$(echo "$line" | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
-                    procname=$(echo "$line" | grep -oE '\(\("[^"]+"' | head -1 | tr -d '(("' )
-                    sighting="${procname:-pid-$pidinfo} -> ${remote} [${state}]"
-                    case "$GLOBAL_SIGHTINGS" in
-                        *"$sighting"*) : ;;
-                        *) GLOBAL_SIGHTINGS="${GLOBAL_SIGHTINGS}${sighting}; " ;;
-                    esac
-                fi
-            done
-        done <<< "$SS_OUT"
+        # pre-filtra UMA VEZ por amostra pra porta 443/8883 - achado em teste real num
+        # servidor com 100+ conexoes: o loop antigo (linha x IP x componente, cada
+        # comparacao chamando grep/awk em subprocesso separado) virava dezenas de
+        # milhares de forks por amostra, levando 4+ minutos pra uma janela de 20s.
+        # Agora: 1 grep de pre-filtro + regex nativo do bash (sem fork) por linha
+        # ja filtrada, e awk so roda nas poucas linhas que realmente batem.
+        ss_443=$(echo "$SS_OUT" | grep -E ':(443|8883)[[:space:]]')
+
+        # ---- varredura sem vies: uma passada so ----
+        if [ -n "$all_known_ips" ] && [ -n "$ss_443" ]; then
+            ip_regex=$(echo "$all_known_ips" | tr ',' '\n' | sed '/^$/d; s/\./\\./g' | paste -sd'|' -)
+            if [ -n "$ip_regex" ]; then
+                while IFS= read -r line; do
+                    [ -z "$line" ] && continue
+                    if [[ "$line" =~ ($ip_regex):(443|8883) ]]; then
+                        state=$(awk '{print $1}' <<< "$line")
+                        remote=$(awk '{print $5}' <<< "$line")
+                        pidinfo=""; [[ "$line" =~ pid=([0-9]+) ]] && pidinfo="${BASH_REMATCH[1]}"
+                        procname=""; [[ "$line" =~ \(\(\"([^\"]+)\" ]] && procname="${BASH_REMATCH[1]}"
+                        sighting="${procname:-pid-$pidinfo} -> ${remote} [${state}]"
+                        case "$GLOBAL_SIGHTINGS" in
+                            *"$sighting"*) : ;;
+                            *) GLOBAL_SIGHTINGS="${GLOBAL_SIGHTINGS}${sighting}; " ;;
+                        esac
+                    fi
+                done <<< "$ss_443"
+            fi
+        fi
+
+        # ---- por componente: uma passada so por componente, regex de PID combinado
+        # em vez de um grep separado pra cada PID individual ----
         for comp in agent_epo edr_hx dxl; do
             pids="${COMP_PIDS[$comp]}"
             [ -z "$pids" ] && continue
             SAMPLE_COUNT[$comp]=$(( SAMPLE_COUNT[$comp] + 1 ))
             known_ips="${COMP_KNOWN_IPS[$comp]}"
+            [ -z "$known_ips" ] || [ -z "$ss_443" ] && continue
             matched="false"; synsent_matched="false"
-            for pid in $pids; do
-                while IFS= read -r line; do
-                    [ -z "$line" ] && continue
-                    # estado e o 1o campo do "ss -tnp" (ex: SYN-SENT, ESTAB, CLOSE-WAIT)
-                    state=$(echo "$line" | awk '{print $1}')
-                    remote=$(echo "$line" | awk '{print $5}')
-                    [ -z "$remote" ] && continue
-                    # so conta porta 443/8883 (trafego Trellix); compara IP por substring
-                    # pra evitar parsing fragil de IPv6 com colchetes
-                    case "$remote" in
-                        *:443|*:8883) : ;;
-                        *) continue ;;
+            pid_regex=$(echo "$pids" | tr ' ' '\n' | sed '/^$/d' | paste -sd'|' -)
+            ip_regex=$(echo "$known_ips" | tr ',' '\n' | sed '/^$/d; s/\./\\./g' | paste -sd'|' -)
+            [ -z "$pid_regex" ] && continue
+            [ -z "$ip_regex" ] && continue
+            while IFS= read -r line; do
+                [ -z "$line" ] && continue
+                if [[ "$line" =~ pid=($pid_regex), ]] && [[ "$line" =~ ($ip_regex):(443|8883) ]]; then
+                    matched="true"
+                    state=$(awk '{print $1}' <<< "$line")
+                    remote=$(awk '{print $5}' <<< "$line")
+                    # SynSent preso (nao so presente por 1 instante) e prova ESPECIFICA
+                    # do processo real do agente de que o SYN saiu mas o SYN-ACK nunca
+                    # voltou - aponta pro caminho de VOLTA especificamente (rota
+                    # assimetrica), nao pro caminho de ida
+                    [ "$state" = "SYN-SENT" ] && synsent_matched="true"
+                    case "${DISTINCT_ENDPOINTS[$comp]}" in
+                        *"$remote"*) : ;;
+                        *) DISTINCT_ENDPOINTS[$comp]="${DISTINCT_ENDPOINTS[$comp]}${remote}; " ;;
                     esac
-                    IFS=',' read -ra ip_list <<< "$known_ips"
-                    for ip in "${ip_list[@]}"; do
-                        [ -z "$ip" ] && continue
-                        if echo "$remote" | grep -qF "$ip"; then
-                            matched="true"
-                            # SynSent preso (nao so presente por 1 instante) e prova
-                            # ESPECIFICA do processo real do agente de que o SYN saiu mas
-                            # o SYN-ACK nunca voltou - aponta pro caminho de VOLTA
-                            # especificamente (rota assimetrica), nao pro caminho de ida
-                            [ "$state" = "SYN-SENT" ] && synsent_matched="true"
-                            case "${DISTINCT_ENDPOINTS[$comp]}" in
-                                *"$remote"*) : ;;
-                                *) DISTINCT_ENDPOINTS[$comp]="${DISTINCT_ENDPOINTS[$comp]}${remote}; " ;;
-                            esac
-                        fi
-                    done
-                done <<< "$(echo "$SS_OUT" | grep "pid=$pid,")"
-            done
+                fi
+            done <<< "$ss_443"
             [ "$matched" = "true" ] && HIT_COUNT[$comp]=$(( HIT_COUNT[$comp] + 1 ))
             [ "$synsent_matched" = "true" ] && SYNSENT_COUNT[$comp]=$(( SYNSENT_COUNT[$comp] + 1 ))
         done
