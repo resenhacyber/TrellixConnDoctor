@@ -281,6 +281,19 @@ try {
     $result.agent_identity.installed_products_error = $_.Exception.Message
 }
 
+# fallback: lista de produtos instalados como 3o sinal de presenca (alem de
+# servico/processo/arquivo) - mesmo tipo de gap achado e corrigido no Linux, onde o
+# pacote "mfedx" aparecia instalado mas nem servico, processo ou caminho de arquivo
+# conhecido batia. Nao reconsultamos Win32_Product aqui (e lento) - reaproveita o
+# resultado que acabamos de coletar acima.
+if ($result.agent_identity.installed_products -and -not $result.components['dxl'].present) {
+    $dxlProduct = $result.agent_identity.installed_products | Where-Object { $_.name -match 'Data Exchange Layer' } | Select-Object -First 1
+    if ($dxlProduct) {
+        $result.components['dxl'].present = $true
+        $result.components['dxl'].file_found = "(produto instalado: $($dxlProduct.name) $($dxlProduct.version))"
+    }
+}
+
 # GUID do agente - caminhos de registro candidatos. AINDA NAO CONFIRMADO
 # empiricamente em campo nesta versao/instalacao especifica (diferente do restante
 # do script, que foi validado contra maquina real) - se nao achar em nenhum

@@ -85,7 +85,9 @@ TENANT_CODE_PATTERN='hex[a-zA-Z0-9]{6}-hx-'
 
 detect_tenant_code() {
     local root code
-    for root in /opt/fireeye /opt/Trellix /opt/trellix /opt/McAfee /opt/mcafee /etc/fireeye /etc/Trellix /etc/McAfee /var/log/fireeye /var/log/xagt; do
+    # /var/McAfee confirmado em teste de campo real como local legitimo de config/log/cert
+    # do agente (certstore, logs/macmnsvc_*.log) - faltava na lista original de busca
+    for root in /opt/fireeye /opt/Trellix /opt/trellix /opt/McAfee /opt/mcafee /etc/fireeye /etc/Trellix /etc/McAfee /var/log/fireeye /var/log/xagt /var/McAfee /var/Trellix /var/trellix; do
         [ -d "$root" ] || continue
         code=$(grep -rlioE "$TENANT_CODE_PATTERN" "$root" 2>/dev/null | head -1 | xargs -r grep -oiE "$TENANT_CODE_PATTERN" 2>/dev/null | head -1)
         code="${code%-hx-}"
@@ -196,10 +198,20 @@ DXL_PROC="false"; pgrep -x dxlclient >/dev/null 2>&1 && DXL_PROC="true"
 # dxlserviceplugin.dll dentro do mfemms), sem processo/servico proprio - arquivo
 # instalado em disco e evidencia valida de presenca.
 DXL_FILE=""
-for f in /opt/McAfee/dxlbroker /opt/McAfee/Data_Exchange_Layer /opt/Trellix/dxl /opt/Trellix/Data_Exchange_Layer /opt/mcafee/dxlbroker /opt/mcafee/Data_Exchange_Layer; do
+for f in /opt/McAfee/dxlbroker /opt/McAfee/Data_Exchange_Layer /opt/Trellix/dxl /opt/Trellix/Data_Exchange_Layer /opt/mcafee/dxlbroker /opt/mcafee/Data_Exchange_Layer /var/McAfee/agent/dxl /var/Trellix/agent/dxl; do
     if [ -d "$f" ]; then DXL_FILE="$f"; break; fi
 done
 [ -n "$DXL_FILE" ] && DXL_PROC="true"
+# fallback: gerenciador de pacotes como 3o sinal de presenca - achado em teste real que
+# o pacote "mfedx" (nome real do DXL no Linux, confirmado empiricamente) estava instalado
+# de verdade mas nem servico, nem processo, nem os caminhos de arquivo conhecidos bateram
+if [ "$DXL_PROC" != "true" ]; then
+    if command -v rpm >/dev/null 2>&1 && rpm -qa 2>/dev/null | grep -qiE '^mfedx|dxlclient|datachannel'; then
+        DXL_PROC="true"; DXL_FILE="(pacote instalado: $(rpm -qa 2>/dev/null | grep -iE '^mfedx|dxlclient|datachannel' | head -1))"
+    elif command -v dpkg >/dev/null 2>&1 && dpkg -l 2>/dev/null | grep -qiE 'mfedx|dxlclient|datachannel'; then
+        DXL_PROC="true"; DXL_FILE="(pacote instalado: $(dpkg -l 2>/dev/null | grep -iE 'mfedx|dxlclient|datachannel' | head -1 | awk '{print $2, $3}'))"
+    fi
+fi
 echo "  DXL Client: servico=$DXL_FOUND ($DXL_NAME) status=$DXL_STATUS processo=$DXL_PROC arquivo=$DXL_FILE"
 
 # disco cheio trava qualquer agente silenciosamente - checagem unica
