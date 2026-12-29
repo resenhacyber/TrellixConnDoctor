@@ -834,7 +834,15 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
     # confirmado pro DXL. O match por IP conhecido do agent_epo evita contaminacao cruzada.
     AGENT_PIDS=$(get_pids macmnsvc cma masvc mfemms mcafee.ma)
     HX_PIDS=$(get_pids xclient xclientppl mvedr mfemvedr xagt)
-    DXL_PIDS=$(get_pids mfemms mcafee.ma)  # DXL roda como plugin dentro do processo do agente
+    # BUG real achado em teste de campo (TesteBricon-Linux): "mfemms" e nome de processo
+    # SO DO WINDOWS (nao existe no Linux) e "mcafee.ma" e o nome da UNIT systemd, nao do
+    # processo (pgrep -x nunca bate nisso) - DXL_PIDS ficava SEMPRE vazio, toda rodada
+    # reportava "processo nao encontrado" mesmo com DXL saudavel. Diferente do Windows
+    # (onde mfemms e um processo host separado de verdade), no Linux nao existe
+    # controlador separado - macmnsvc E o processo que hospeda o plugin DXL (confirmado
+    # via doc oficial Trellix + evidencia de campo: global_process_sightings so mostra
+    # macmnsvc/masvc, nunca um processo DXL proprio). Usa os mesmos PIDs reais do Agente.
+    DXL_PIDS=$(get_pids macmnsvc cma masvc)
 
     COMP_PIDS[agent_epo]="$AGENT_PIDS"
     COMP_PIDS[edr_hx]="$HX_PIDS"
