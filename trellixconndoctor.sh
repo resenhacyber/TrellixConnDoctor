@@ -765,6 +765,18 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
     all_known_ips=""
     for k in "${!EP_IPS[@]}"; do all_known_ips="${all_known_ips},${EP_IPS[$k]}"; done
 
+    # ---- captura de pacotes (bonus, SO EXIGE root/sudo - sempre que possivel, roda em
+    # paralelo com a amostragem abaixo pra nao dobrar o tempo de espera) - mesmo recurso
+    # que ja existia no Windows via pktmon, faltava o equivalente aqui via tcpdump
+    VALIDATE_PCAP=""
+    if { [ "$SUDO_OK" = "true" ] || [ "$CAP_OK" = "true" ]; } && [ "$TCPDUMP_OK" = "true" ]; then
+        ts_pcap=$(date -u +%Y%m%d_%H%M%S)
+        VALIDATE_PCAP="$OUTDIR/tcpdump_validate_all_${ts_pcap}.pcap"
+        $SUDO_PREFIX timeout "$CAPTURE_SECONDS" tcpdump -U -i any port 443 or port 8883 -w "$VALIDATE_PCAP" >/dev/null 2>&1 &
+        VALIDATE_PCAP_PID=$!
+        echo "  (privilegio detectado - captura de pacotes rodando em paralelo com a amostragem)"
+    fi
+
     # ---- LINHA DE BASE: snapshot ANTES de disparar o cmdagent ----
     # Sem isso, uma conexao vista logo apos o comando e ambigua - pode ter sido causada
     # pelo comando, ou pode ja existir de algum ciclo anterior. Registrar o estado ANTES
@@ -1124,6 +1136,16 @@ if [ "$SKIP_VALIDATE" != "true" ]; then
         echo "$GLOBAL_SIGHTINGS" | tr ';' '\n' | sed '/^ *$/d' | sed 's/^/    /'
     else
         echo "  -- varredura sem vies: NENHUM processo do sistema conectou a nenhum IP conhecido da Trellix durante a janela --"
+    fi
+
+    # finaliza a captura de pacotes (se estava rodando) depois que a amostragem terminou
+    if [ -n "$VALIDATE_PCAP_PID" ]; then
+        wait "$VALIDATE_PCAP_PID" 2>/dev/null
+        if [ -s "$VALIDATE_PCAP" ]; then
+            echo "  >> captura de pacotes (bonus) salva: $VALIDATE_PCAP"
+        else
+            rm -f "$VALIDATE_PCAP" 2>/dev/null
+        fi
     fi
     echo "=============================================="
 fi
